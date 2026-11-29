@@ -6,10 +6,13 @@ import com.example.data.model.SignalingEnvelope
 import com.example.data.network.ApiService
 import com.example.data.network.BackendJsonParser
 import com.example.data.network.RetrofitClient
+import com.example.data.network.SupabaseRestClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,13 +42,13 @@ enum class SignalingTransportState {
 }
 
 /**
- * Dual-transport global internet signaling client via https://rendar2-o9gq.onrender.com.
- * Uses /api/webrtc/ice-servers, /api/calls/signal, /api/calls/poll, /api/calls/active,
- * and WSS WebSocket signaling simultaneously for reliable calling across Wi-Fi and mobile data.
+ * Dual-transport global internet signaling client via https://rendar2-o9gq.onrender.com
+ * AND Supabase public.call_signals for reliable cross-device WebRTC offer/answer/ICE delivery.
  */
 class SignalingClient(
     private val okHttpClient: OkHttpClient = RetrofitClient.okHttpClient,
-    private val apiService: ApiService = RetrofitClient.apiService
+    private val apiService: ApiService = RetrofitClient.apiService,
+    private val supabaseClient: SupabaseRestClient = SupabaseRestClient()
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -62,6 +65,9 @@ class SignalingClient(
 
     @Volatile
     private var highFrequencyCallMode: Boolean = false
+
+    @Volatile
+    private var lastSupabaseSignalSinceMs: Long = 0L
 
     private val _transportState = MutableStateFlow(SignalingTransportState.DISCONNECTED)
     val transportState: StateFlow<SignalingTransportState> = _transportState.asStateFlow()
@@ -84,6 +90,7 @@ class SignalingClient(
         if (currentUserId == userId && !isStopped && pollJob?.isActive == true) return
         currentUserId = userId
         isStopped = false
+        lastSupabaseSignalSinceMs = System.currentTimeMillis() - 60_000L
         openWebSocket(userId)
         startCallPolling(userId)
         scope.launch {
@@ -153,25 +160,53 @@ class SignalingClient(
         pollJob = scope.launch {
             var tick = 0
             while (isActive && !isStopped && currentUserId == userId) {
-                runCatching {
-                    val response = apiService.pollCallSignals(userId)
-                    if (response.code() == 403) {
-                        _blockedSignals.tryEmit(BLOCKED_MESSAGE)
-                    } else if (response.isSuccessful) {
-                        if (_transportState.value == SignalingTransportState.CONNECTING) {
-                            _transportState.value = SignalingTransportState.REST_BRIDGE_ACTIVE
+                coroutineScope {
+                    val renderJob = async {
+                        runCatching {
+                            val response = apiService.pollCallSignals(userId)
+                            if (response.code() == 403) {
+                                _blockedSignals.tryEmit(BLOCKED_MESSAGE)
+                            } else if (response.isSuccessful) {
+                                if (_transportState.value == SignalingTransportState.CONNECTING) {
+                                    _transportState.value = SignalingTransportState.REST_BRIDGE_ACTIVE
+                                }
+                                val raw = response.body()?.string().orEmpty()
+                                val signals = BackendJsonParser.parseCallSignals(raw)
+                                onRestSignalsReceived(signals)
+                            }
                         }
-                        val raw = response.body()?.string().orEmpty()
-                        val signals = BackendJsonParser.parseCallSignals(raw)
-                        onRestSignalsReceived(signals)
                     }
+                    val supaJob = async {
+                        if (supabaseClient.isConfigured()) {
+                            runCatching {
+                                val supaSignals = supabaseClient.pollCallSignals(
+                                    receiverId = userId,
+                                    sinceMs = lastSupabaseSignalSinceMs
+                                )
+                                if (supaSignals.isNotEmpty()) {
+                                    val maxTs = supaSignals.maxOf { it.timestampMs }
+                                    if (maxTs > lastSupabaseSignalSinceMs) {
+                                        lastSupabaseSignalSinceMs = (maxTs - 8_000L).coerceAtLeast(lastSupabaseSignalSinceMs)
+                                    }
+                                    if (_transportState.value == SignalingTransportState.CONNECTING) {
+                                        _transportState.value = SignalingTransportState.REST_BRIDGE_ACTIVE
+                                    }
+                                    onRestSignalsReceived(supaSignals)
+                                } else if (_transportState.value == SignalingTransportState.CONNECTING) {
+                                    _transportState.value = SignalingTransportState.REST_BRIDGE_ACTIVE
+                                }
+                            }
+                        }
+                    }
+                    renderJob.await()
+                    supaJob.await()
                 }
                 val activeModulo = if (highFrequencyCallMode) 4 else 3
                 if (tick % activeModulo == 1) {
                     fetchActiveCalls(userId)
                 }
                 tick++
-                delay(if (highFrequencyCallMode) 600L else 1_800L)
+                delay(if (highFrequencyCallMode) 600L else 1_500L)
             }
         }
     }
@@ -247,7 +282,7 @@ class SignalingClient(
         } else {
             0L
         }
-        if (envelope.type == "offer" && ageMs > 90_000L) {
+        if ((envelope.type == "offer" || envelope.type == "call_end" || envelope.type == "call_reject") && ageMs > 90_000L) {
             processedSignalIds.add(envelope.signalId)
             return
         }
@@ -263,7 +298,7 @@ class SignalingClient(
         // 1. Push via open WebSocket when available
         webSocket?.send(rawJsonPayload)
 
-        // 2. Send directly to Render /api/calls/signal endpoint
+        // 2. Send to Render /api/calls/signal AND Supabase public.call_signals concurrently
         val signalBody = JSONObject().apply {
             put("signal_id", envelope.signalId)
             put("type", envelope.type)
@@ -281,24 +316,46 @@ class SignalingClient(
             put("timestamp_ms", envelope.timestampMs)
         }.toString()
 
-        var signalResp = runCatching {
-            apiService.sendCallSignal(signalBody.toRequestBody(jsonMediaType))
-        }.getOrNull()
+        val (signalResp, supaOk) = coroutineScope {
+            val renderDef = async {
+                runCatching {
+                    apiService.sendCallSignal(signalBody.toRequestBody(jsonMediaType))
+                }.getOrNull()
+            }
+            val supaDef = async {
+                if (envelope.type != "read_receipt" && supabaseClient.isConfigured()) {
+                    supabaseClient.sendCallSignal(envelope)
+                } else {
+                    false
+                }
+            }
+            renderDef.await() to supaDef.await()
+        }
 
         if (signalResp?.code() == 403) {
             _blockedSignals.tryEmit(BLOCKED_MESSAGE)
             return
         }
 
-        if ((signalResp == null || !signalResp.isSuccessful) && envelope.type != "read_receipt") {
+        var finalRenderResp = signalResp
+        var finalSupaOk = supaOk
+        if ((finalRenderResp == null || !finalRenderResp.isSuccessful) && !finalSupaOk && envelope.type != "read_receipt") {
             delay(220L)
-            signalResp = runCatching {
-                apiService.sendCallSignal(signalBody.toRequestBody(jsonMediaType))
-            }.getOrNull()
+            val retryPair = coroutineScope {
+                val rDef = async {
+                    runCatching { apiService.sendCallSignal(signalBody.toRequestBody(jsonMediaType)) }.getOrNull()
+                }
+                val sDef = async {
+                    if (supabaseClient.isConfigured()) supabaseClient.sendCallSignal(envelope) else false
+                }
+                rDef.await() to sDef.await()
+            }
+            finalRenderResp = retryPair.first
+            finalSupaOk = retryPair.second
         }
 
-        // Fallback/compat: also mirror via /api/messages if signal endpoint returned error
-        if (signalResp == null || !signalResp.isSuccessful) {
+        // Fallback/compat: also mirror via /api/messages if Render signal endpoint failed
+        if (finalRenderResp == null || !finalRenderResp.isSuccessful) {
             val msgFallback = JSONObject().apply {
                 put("sender_id", envelope.sender)
                 put("senderId", envelope.sender)

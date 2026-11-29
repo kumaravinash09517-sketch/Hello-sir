@@ -414,6 +414,9 @@ interface ChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertComment(comment: SocialCommentEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertComments(comments: List<SocialCommentEntity>)
+
     @Query("SELECT * FROM profile_extras")
     fun observeProfileExtras(): Flow<List<ProfileExtraEntity>>
 
@@ -465,8 +468,14 @@ interface ChatDao {
     @Query("SELECT * FROM social_relations ORDER BY timestampMs DESC")
     fun observeSocialRelations(): Flow<List<SocialRelationEntity>>
 
+    @Query("SELECT * FROM social_relations")
+    suspend fun getAllSocialRelations(): List<SocialRelationEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSocialRelation(relation: SocialRelationEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSocialRelations(relations: List<SocialRelationEntity>)
 
     @Query("DELETE FROM social_relations WHERE followerId = :followerId AND followingId = :followingId")
     suspend fun deleteSocialRelation(followerId: String, followingId: String)

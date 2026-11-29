@@ -137,7 +137,10 @@ fun ProfileScreen(
     val displayedFollowingCount = maxOf(extras.followingCount, followingList.size)
 
     val userPosts = remember(uiState.socialPosts, targetUserId) {
-        uiState.socialPosts.filter { it.authorId.equals(targetUserId, ignoreCase = true) }
+        val cleanTarget = targetUserId.trim()
+        uiState.socialPosts
+            .filter { it.authorId.trim().equals(cleanTarget, ignoreCase = true) }
+            .sortedByDescending { it.timestampMs }
     }
     val userReels = remember(userPosts) {
         userPosts.filter { it.mediaType == SocialMediaType.REEL }
@@ -868,6 +871,16 @@ private fun FollowListBottomSheet(
                                 }
                                 if (!isSelfRow) {
                                     if (selectedTab == 0 && isMe) {
+                                        OutlinedButton(
+                                            onClick = { onToggleFollow(user.userId) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 38.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isFollowed) "Following" else "Follow Back",
+                                                maxLines = 1
+                                            )
+                                        }
                                         TextButton(onClick = { onRemoveFollower(user.userId) }) {
                                             Text("Remove", color = MaterialTheme.colorScheme.error)
                                         }
@@ -881,7 +894,7 @@ private fun FollowListBottomSheet(
                                     }
                                     IconButton(
                                         onClick = { onBlockUser(user.userId, user.name) },
-                                        modifier = Modifier.size(36.dp)
+                                        modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Block,

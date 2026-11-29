@@ -244,6 +244,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+    val inAppNotifications: SharedFlow<ActivityNotification> = repository.inAppNotifications
 
     @Suppress("UNCHECKED_CAST")
     val uiState: StateFlow<ChatUiState> = combine(

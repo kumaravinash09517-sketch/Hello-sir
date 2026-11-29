@@ -1,5 +1,8 @@
 package com.example
 
+import com.example.data.local.ActivityNotificationEntity
+import com.example.data.model.ActivityNotification
+import com.example.data.model.ActivityType
 import com.example.data.model.BlockedUser
 import com.example.data.model.ChatMessage
 import com.example.data.model.ChatUser
@@ -292,8 +295,8 @@ class HeaderSanitizerAndSocialTest {
     }
 
     @Test
-    fun supabaseRestClient_parsesUsersResponse() {
-        val raw = """
+    fun supabaseRestClient_parsesUsersFollowsLikesCommentsAndBlocks() {
+        val rawUsers = """
             [
               {
                 "user_id": "priya_99",
@@ -301,15 +304,61 @@ class HeaderSanitizerAndSocialTest {
                 "avatar_url": "priya.jpg",
                 "bio": "Hello Sir creator",
                 "phone": "9876543210",
+                "online": true,
+                "status": "online",
+                "followers_count": 42,
+                "following_count": 15,
                 "last_seen": 1700000000000
               }
             ]
         """.trimIndent()
-        val parsed = SupabaseRestClient.parseSupabaseUsers(raw)
+        val parsed = SupabaseRestClient.parseSupabaseUsers(rawUsers)
         assertEquals(1, parsed.size)
         assertEquals("priya_99", parsed.first().userId)
         assertEquals("https://rendar2-o9gq.onrender.com/uploads/priya.jpg", parsed.first().avatarUrl)
         assertEquals("Hello Sir creator", parsed.first().bio)
+        assertEquals(true, parsed.first().explicitOnline)
+        assertEquals("online", parsed.first().statusText)
+
+        val followCounts = SupabaseRestClient.parseSupabaseUserFollowCounts(rawUsers)
+        assertEquals(42 to 15, followCounts["priya_99"])
+
+        val follows = SupabaseRestClient.parseSupabaseFollows(
+            """[{"follower_id":"rohit","following_id":"priya_99","timestamp_ms":1700000000100}]"""
+        )
+        assertEquals(1, follows.size)
+        assertEquals("rohit", follows.first().followerId)
+        assertEquals("priya_99", follows.first().followingId)
+
+        val likes = SupabaseRestClient.parseSupabasePostLikes(
+            """[{"post_id":"post_1","user_id":"rohit","created_at":1700000000200}]"""
+        )
+        assertEquals(1, likes.size)
+        assertEquals("post_1", likes.first().postId)
+
+        val comments = SupabaseRestClient.parseSupabasePostComments(
+            """[{"id":"cmt_1","post_id":"post_1","author_id":"rohit","author_name":"Rohit","text":"Mast post","timestamp_ms":1700000000300}]"""
+        )
+        assertEquals(1, comments.size)
+        assertEquals("Mast post", comments.first().text)
+
+        val blocks = SupabaseRestClient.parseSupabaseBlocks(
+            """[{"user_id":"priya_99","blocked_user_id":"spam_1","blocked_name":"Spammer","timestamp_ms":1700000000400}]"""
+        )
+        assertEquals(1, blocks.size)
+        assertEquals("spam_1", blocks.first().userId)
+
+        val callNotif = ActivityNotification(
+            id = "call_sig_1",
+            type = ActivityType.CALL,
+            actorId = "rohit",
+            actorName = "Rohit",
+            postSnippet = "Incoming video call",
+            timestampMs = 1700000000500L
+        )
+        val roundTripped = ActivityNotificationEntity.fromDomain(callNotif).toDomain()
+        assertEquals(ActivityType.CALL, roundTripped.type)
+        assertEquals("Incoming video call", roundTripped.postSnippet)
     }
 
     @Test

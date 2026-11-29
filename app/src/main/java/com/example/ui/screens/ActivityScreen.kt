@@ -16,12 +16,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -71,7 +72,10 @@ fun ActivityScreen(
     val totalReach = remember(myPosts) { myPosts.sumOf { it.reachCount } }
     val totalLikes = remember(myPosts) { myPosts.sumOf { it.likeCount } }
     val totalComments = remember(myPosts) { myPosts.sumOf { it.commentCount } }
-    val followerCount = uiState.profileExtras[myUserId]?.followersCount ?: 0
+    val followerCount = maxOf(
+        uiState.profileExtras[myUserId]?.followersCount ?: 0,
+        uiState.followersOf(myUserId).size
+    )
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -128,7 +132,7 @@ fun ActivityScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.TrendingUp,
+                                imageVector = Icons.AutoMirrored.Rounded.TrendingUp,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
@@ -223,6 +227,7 @@ private fun ActivityRowCard(
         ActivityType.COMMENT -> Triple(Icons.Rounded.ChatBubble, Color(0xFF0D6E5E), "commented: ${item.postSnippet}")
         ActivityType.FOLLOW -> Triple(Icons.Rounded.PersonAdd, Color(0xFF2563EB), "started following you")
         ActivityType.REPOST -> Triple(Icons.Rounded.Repeat, Color(0xFFD96133), "reposted your post")
+        ActivityType.CALL -> Triple(Icons.Rounded.Call, Color(0xFF16A34A), item.postSnippet.ifBlank { "called you" })
     }
     val timeLabel = remember(item.timestampMs) {
         SimpleDateFormat("MMM d • h:mm a", Locale.getDefault()).format(Date(item.timestampMs))

@@ -164,6 +164,9 @@ class ChatRepository(
     private val _blockedEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val blockedEvents: SharedFlow<String> = _blockedEvents.asSharedFlow()
 
+    private val _inAppNotifications = MutableSharedFlow<ActivityNotification>(extraBufferCapacity = 16)
+    val inAppNotifications: SharedFlow<ActivityNotification> = _inAppNotifications.asSharedFlow()
+
     init {
         RetrofitClient.activeUserIdProvider = { _session.value?.userId }
 
@@ -188,6 +191,19 @@ class ChatRepository(
                     webRTCClient.setCurrentUser(saved.userId, saved.name)
                     signalingClient.connect(saved.userId)
                     ensureMyProfileExtra(saved.userId)
+                    launch {
+                        val existing = dao.getUserById(saved.userId)?.toDomain()
+                        val extra = dao.getProfileExtra(saved.userId)?.toDomain()
+                        supabaseClient.upsertUserProfile(
+                            userId = saved.userId,
+                            name = saved.name,
+                            phone = saved.phone,
+                            deviceId = saved.deviceLockId,
+                            bio = extra?.bio ?: existing?.bio.orEmpty(),
+                            avatarUrl = existing?.avatarUrl.orEmpty(),
+                            online = true
+                        )
+                    }
                     startPolling()
                 } else {
                     signalingClient.disconnect()
@@ -280,13 +296,14 @@ class ChatRepository(
                 api.createOrUpdateProfile(profileJson.toRequestBody(jsonMediaType))
             }
 
-            // 4. Mirror to Supabase REST cleanly if configured
-            scope.launch {
+            // 4. Immediately upsert profile into Supabase public.users (online = true)
+            if (supabaseClient.isConfigured()) {
                 supabaseClient.upsertUserProfile(
                     userId = resolvedId,
                     name = resolvedName,
                     phone = resolvedPhone,
-                    deviceId = deviceLockId
+                    deviceId = deviceLockId,
+                    online = true
                 )
             }
 
@@ -312,30 +329,50 @@ class ChatRepository(
         val clean = query.trim().removePrefix("@")
         if (clean.isEmpty()) return emptyList()
 
-        val found = mutableListOf<ChatUser>()
-        runCatching {
-            val searchResp = api.searchUsers(clean)
-            if (searchResp.code() == 403) {
-                _blockedEvents.tryEmit(BLOCKED_MESSAGE)
-                return emptyList()
+        val found = Collections.synchronizedList(mutableListOf<ChatUser>())
+        var blocked = false
+        coroutineScope {
+            val sDef = async {
+                runCatching {
+                    val searchResp = api.searchUsers(clean)
+                    if (searchResp.code() == 403) {
+                        blocked = true
+                    } else if (searchResp.isSuccessful) {
+                        found += BackendJsonParser.parseUsers(searchResp.body()?.string().orEmpty())
+                    }
+                }
             }
-            if (searchResp.isSuccessful) {
-                found += BackendJsonParser.parseUsers(searchResp.body()?.string().orEmpty())
+            val fDef = async {
+                runCatching {
+                    val findResp = api.findUser(
+                        userId = clean,
+                        userIdSnake = clean,
+                        username = clean,
+                        phone = if (clean.all { it.isDigit() || it == '+' }) clean else null
+                    )
+                    if (findResp.isSuccessful) {
+                        found += BackendJsonParser.parseUsers(findResp.body()?.string().orEmpty())
+                    }
+                }
             }
+            val supaSearchDef = async {
+                if (supabaseClient.isConfigured()) {
+                    found += supabaseClient.searchUsers(clean)
+                }
+            }
+            val supaExactDef = async {
+                if (supabaseClient.isConfigured()) {
+                    found += supabaseClient.fetchUserById(clean)
+                }
+            }
+            sDef.await()
+            fDef.await()
+            supaSearchDef.await()
+            supaExactDef.await()
         }
-        runCatching {
-            val findResp = api.findUser(
-                userId = clean,
-                userIdSnake = clean,
-                username = clean,
-                phone = if (clean.all { it.isDigit() || it == '+' }) clean else null
-            )
-            if (findResp.isSuccessful) {
-                found += BackendJsonParser.parseUsers(findResp.body()?.string().orEmpty())
-            }
-        }
-        if (supabaseClient.isConfigured()) {
-            found += supabaseClient.searchUsers(clean)
+        if (blocked) {
+            _blockedEvents.tryEmit(BLOCKED_MESSAGE)
+            return emptyList()
         }
 
         val existingMap = dao.getAllUsers().associateBy { it.userId.lowercase(Locale.US) }
@@ -350,73 +387,196 @@ class ChatRepository(
     suspend fun fetchAndCacheUser(userId: String) {
         val clean = userId.trim().removePrefix("@")
         if (clean.isEmpty()) return
-        val found = mutableListOf<ChatUser>()
-        runCatching {
-            val resp = api.findUser(userId = clean, userIdSnake = clean, username = clean)
-            if (resp.isSuccessful) {
-                found += BackendJsonParser.parseUsers(resp.body()?.string().orEmpty())
+        val found = Collections.synchronizedList(mutableListOf<ChatUser>())
+        val remotePosts = Collections.synchronizedList(mutableListOf<SocialPost>())
+        val remoteFollows = Collections.synchronizedList(mutableListOf<SocialRelation>())
+
+        coroutineScope {
+            val a1 = async {
+                runCatching {
+                    val resp = api.findUser(userId = clean, userIdSnake = clean, username = clean)
+                    if (resp.isSuccessful) {
+                        found += BackendJsonParser.parseUsers(resp.body()?.string().orEmpty())
+                    }
+                }
             }
+            val a2 = async {
+                if (supabaseClient.isConfigured()) {
+                    found += supabaseClient.fetchUserById(clean)
+                    found += supabaseClient.searchUsers(clean)
+                }
+            }
+            val p1 = async {
+                runCatching {
+                    val userPostsResp = api.getUserPosts(clean)
+                    if (userPostsResp.isSuccessful) {
+                        remotePosts += BackendJsonParser.parseSocialPosts(userPostsResp.body()?.string().orEmpty())
+                    }
+                }
+            }
+            val p2 = async {
+                runCatching {
+                    val queryPostsResp = api.getPosts(userId = clean)
+                    if (queryPostsResp.isSuccessful) {
+                        remotePosts += BackendJsonParser.parseSocialPosts(queryPostsResp.body()?.string().orEmpty())
+                    }
+                }
+            }
+            val p3 = async {
+                if (supabaseClient.isConfigured()) {
+                    remotePosts += supabaseClient.fetchSocialPostsByAuthor(clean)
+                }
+            }
+            val f1 = async {
+                if (supabaseClient.isConfigured()) {
+                    remoteFollows += supabaseClient.fetchFollowsForUser(clean)
+                }
+            }
+            a1.await(); a2.await(); p1.await(); p2.await(); p3.await(); f1.await()
         }
-        if (supabaseClient.isConfigured()) {
-            found += supabaseClient.searchUsers(clean)
-        }
+
         if (found.isNotEmpty()) {
             val existingMap = dao.getAllUsers().associateBy { it.userId.lowercase(Locale.US) }
             val merged = mergeUserLists(found, existingMap)
             dao.upsertUsers(merged.map { UserEntity.fromDomain(it) })
             syncUserBiosToExtras(merged)
         }
-
-        // Also pull that user's public posts/reels directly so Profile grid populates immediately
-        val remotePosts = mutableListOf<SocialPost>()
-        runCatching {
-            val userPostsResp = api.getUserPosts(clean)
-            if (userPostsResp.isSuccessful) {
-                remotePosts += BackendJsonParser.parseSocialPosts(userPostsResp.body()?.string().orEmpty())
-            }
-        }
-        runCatching {
-            val queryPostsResp = api.getPosts(userId = clean)
-            if (queryPostsResp.isSuccessful) {
-                remotePosts += BackendJsonParser.parseSocialPosts(queryPostsResp.body()?.string().orEmpty())
-            }
-        }
-        if (supabaseClient.isConfigured()) {
-            remotePosts += supabaseClient.fetchSocialPostsByAuthor(clean)
-        }
         if (remotePosts.isNotEmpty()) {
-            dao.insertSocialPostsIfAbsent(remotePosts.distinctBy { it.id }.map { SocialPostEntity.fromDomain(it) })
+            mergeAndUpsertRemotePosts(remotePosts.distinctBy { it.id })
+        }
+        if (remoteFollows.isNotEmpty()) {
+            dao.upsertSocialRelations(
+                remoteFollows.map { SocialRelationEntity(it.followerId, it.followingId, it.timestampMs) }
+            )
+            recalculateFollowExtras(_session.value?.userId)
         }
     }
 
     suspend fun refreshFeed(): NetworkResult<FeedPayload> {
         val currentUser = _session.value ?: return NetworkResult.Error("Not logged in.")
         return try {
-            // 1. Fetch active users list from /api/users
-            val usersResp = api.getUsers()
-            if (usersResp.code() == 403) {
+            // 1. Query Render (/api/users, /api/posts) AND Supabase (users, posts, follows, likes, comments, blocks) in parallel
+            var renderUsersOk = false
+            var renderBlocked = false
+            var renderUsersErrorCode: Int? = null
+            var rawUsers = ""
+
+            val allUsers = Collections.synchronizedList(mutableListOf<ChatUser>())
+            val collectedMessages = Collections.synchronizedList(mutableListOf<ChatMessage>())
+            val collectedSignals = Collections.synchronizedList(mutableListOf<SignalingEnvelope>())
+            val collectedPosts = Collections.synchronizedList(mutableListOf<SocialPost>())
+            val collectedActions = Collections.synchronizedList(mutableListOf<SocialActionEnvelope>())
+
+            var supabaseUsersOk = false
+            var supabaseFollowCounts: Map<String, Pair<Int, Int>> = emptyMap()
+            var supabaseFollows: List<SocialRelation>? = null
+            var supabaseLikes: List<com.example.data.network.SupabasePostLike> = emptyList()
+            var supabaseComments: List<SocialComment> = emptyList()
+            var supabaseBlocks: List<BlockedUser> = emptyList()
+
+            coroutineScope {
+                val rUsersDef = async {
+                    runCatching {
+                        val resp = api.getUsers()
+                        if (resp.code() == 403) {
+                            renderBlocked = true
+                        } else if (resp.isSuccessful) {
+                            renderUsersOk = true
+                            rawUsers = resp.body()?.string().orEmpty()
+                        } else {
+                            renderUsersErrorCode = resp.code()
+                        }
+                    }
+                }
+                val rPostsDef = async {
+                    runCatching {
+                        val postsResp = api.getPosts()
+                        if (postsResp.isSuccessful) {
+                            collectedPosts += BackendJsonParser.parseSocialPosts(postsResp.body()?.string().orEmpty())
+                        }
+                    }
+                }
+                val supaPresenceDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        supabaseClient.updateUserPresence(currentUser.userId, online = true)
+                    }
+                }
+                val supaUsersDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        val raw = supabaseClient.fetchUsersRaw()
+                        if (raw != null) {
+                            supabaseUsersOk = true
+                            allUsers += SupabaseRestClient.parseSupabaseUsers(raw)
+                            supabaseFollowCounts = SupabaseRestClient.parseSupabaseUserFollowCounts(raw)
+                        }
+                    }
+                }
+                val supaPostsDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        collectedPosts += supabaseClient.fetchSocialPosts()
+                    }
+                }
+                val supaFollowsDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        supabaseFollows = supabaseClient.fetchAllFollows()
+                    }
+                }
+                val supaLikesDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        supabaseLikes = supabaseClient.fetchRecentPostLikes()
+                    }
+                }
+                val supaCommentsDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        supabaseComments = supabaseClient.fetchRecentPostComments()
+                    }
+                }
+                val supaBlocksDef = async {
+                    if (supabaseClient.isConfigured()) {
+                        supabaseBlocks = supabaseClient.fetchBlocksForUser(currentUser.userId)
+                    }
+                }
+
+                rUsersDef.await()
+                rPostsDef.await()
+                supaPresenceDef.await()
+                supaUsersDef.await()
+                supaPostsDef.await()
+                supaFollowsDef.await()
+                supaLikesDef.await()
+                supaCommentsDef.await()
+                supaBlocksDef.await()
+            }
+
+            if (renderBlocked) {
                 _blockedEvents.tryEmit(BLOCKED_MESSAGE)
                 return NetworkResult.Blocked(BLOCKED_MESSAGE)
             }
-            if (!usersResp.isSuccessful) {
-                val err = "Sync error (${usersResp.code()})"
+
+            if (!renderUsersOk && !supabaseUsersOk) {
+                val err = if (renderUsersErrorCode != null) {
+                    "Sync error ($renderUsersErrorCode)"
+                } else {
+                    "Unable to reach server. Retrying…"
+                }
                 _syncError.value = err
                 return NetworkResult.Error(err)
             }
 
-            val rawUsers = usersResp.body()?.string().orEmpty()
-            val parsedUsersFromUsersApi = BackendJsonParser.parseUsers(rawUsers)
-            val parsedUsersFeed = BackendJsonParser.parseFeed(rawUsers)
-
-            val allUsers = mutableListOf<ChatUser>()
-            allUsers += parsedUsersFromUsersApi
-            if (parsedUsersFeed.users.isNotEmpty()) {
-                allUsers += parsedUsersFeed.users
-            }
-
-            // Optional Supabase user enrichment if configured
-            if (supabaseClient.isConfigured()) {
-                allUsers += supabaseClient.fetchUsers()
+            val parsedUsersFeed = if (rawUsers.isNotBlank()) {
+                val parsedUsersFromUsersApi = BackendJsonParser.parseUsers(rawUsers)
+                val feedFromUsers = BackendJsonParser.parseFeed(rawUsers)
+                allUsers += parsedUsersFromUsersApi
+                if (feedFromUsers.users.isNotEmpty()) {
+                    allUsers += feedFromUsers.users
+                }
+                collectedMessages += feedFromUsers.messages
+                collectedSignals += feedFromUsers.signals
+                collectedPosts += feedFromUsers.posts
+                collectedActions += feedFromUsers.socialActions
+                feedFromUsers
+            } else {
+                null
             }
 
             val existingMap = dao.getAllUsers().associateBy { it.userId.lowercase(Locale.US) }
@@ -427,7 +587,18 @@ class ChatRepository(
                 syncUserBiosToExtras(dedupedUsers)
             }
 
-            // 2. Poll global broadcast ("all"), active chat, and ALL peer threads in bounded parallel batches
+            // Reconcile blocks from Supabase
+            for (blk in supabaseBlocks) {
+                dao.upsertBlockedUser(
+                    BlockedUserEntity(
+                        blockedUserId = blk.userId,
+                        blockedName = blk.name,
+                        timestampMs = blk.timestampMs
+                    )
+                )
+            }
+
+            // 2. Poll global broadcast ("all"), active chat, and peer threads on Render in bounded parallel batches
             val peerIdsToPoll = linkedSetOf(BROADCAST_TARGET_ID)
             activePeerTarget?.takeIf { it.isNotBlank() }?.let { peerIdsToPoll.add(it) }
             val existingUsers = dedupedUsers.ifEmpty { dao.getAllUsers().map { it.toDomain() } }
@@ -435,26 +606,6 @@ class ChatRepository(
                 .filterNot { it.userId.equals(currentUser.userId, ignoreCase = true) }
                 .sortedByDescending { it.lastSeenEpochMs ?: 0L }
                 .forEach { peerIdsToPoll.add(it.userId) }
-
-            val collectedMessages = Collections.synchronizedList(mutableListOf<ChatMessage>())
-            val collectedSignals = Collections.synchronizedList(mutableListOf<SignalingEnvelope>())
-            val collectedPosts = Collections.synchronizedList(mutableListOf<SocialPost>())
-            val collectedActions = Collections.synchronizedList(mutableListOf<SocialActionEnvelope>())
-
-            collectedMessages += parsedUsersFeed.messages
-            collectedSignals += parsedUsersFeed.signals
-            collectedPosts += parsedUsersFeed.posts
-            collectedActions += parsedUsersFeed.socialActions
-
-            if (supabaseClient.isConfigured()) {
-                collectedPosts += supabaseClient.fetchSocialPosts()
-            }
-            runCatching {
-                val postsResp = api.getPosts()
-                if (postsResp.isSuccessful) {
-                    collectedPosts += BackendJsonParser.parseSocialPosts(postsResp.body()?.string().orEmpty())
-                }
-            }
 
             var blockedByPeerPoll = false
             val semaphore = Semaphore(4)
@@ -497,13 +648,23 @@ class ChatRepository(
             }
             val finalPosts = collectedPosts.distinctBy { it.id }
             if (finalPosts.isNotEmpty()) {
-                dao.insertSocialPostsIfAbsent(finalPosts.map { SocialPostEntity.fromDomain(it) })
+                mergeAndUpsertRemotePosts(finalPosts)
             }
             if (collectedActions.isNotEmpty()) {
                 applyIncomingSocialActions(
                     collectedActions.distinctBy { it.actionId }.sortedBy { it.timestampMs }
                 )
             }
+
+            // Reconcile live Supabase follows, likes, comments & user follow counts
+            reconcileSupabaseSocialState(
+                currentUser = currentUser,
+                users = dedupedUsers,
+                followCounts = supabaseFollowCounts,
+                remoteFollows = supabaseFollows,
+                remoteLikes = supabaseLikes,
+                remoteComments = supabaseComments
+            )
 
             _lastSyncMs.value = System.currentTimeMillis()
             _syncError.value = null
@@ -531,6 +692,225 @@ class ChatRepository(
             _syncError.value = msg
             NetworkResult.Error(msg)
         }
+    }
+
+    private suspend fun mergeAndUpsertRemotePosts(remotePosts: List<SocialPost>) {
+        if (remotePosts.isEmpty()) return
+        for (remote in remotePosts) {
+            val local = dao.getPostById(remote.id)?.toDomain()
+            if (local == null) {
+                dao.upsertSocialPost(SocialPostEntity.fromDomain(remote))
+            } else {
+                val merged = local.copy(
+                    authorName = remote.authorName.ifBlank { local.authorName },
+                    mediaUri = remote.mediaUri.ifBlank { local.mediaUri },
+                    inlineImageBase64 = if (remote.mediaUri.startsWith("http", true)) {
+                        local.inlineImageBase64
+                    } else {
+                        remote.inlineImageBase64.ifBlank { local.inlineImageBase64 }
+                    },
+                    caption = remote.caption.ifBlank { local.caption },
+                    likeCount = maxOf(local.likeCount, remote.likeCount),
+                    commentCount = maxOf(local.commentCount, remote.commentCount),
+                    shareCount = maxOf(local.shareCount, remote.shareCount),
+                    reachCount = maxOf(local.reachCount, remote.reachCount)
+                )
+                dao.upsertSocialPost(SocialPostEntity.fromDomain(merged))
+            }
+        }
+    }
+
+    private suspend fun reconcileSupabaseSocialState(
+        currentUser: UserSession,
+        users: List<ChatUser>,
+        followCounts: Map<String, Pair<Int, Int>>,
+        remoteFollows: List<SocialRelation>?,
+        remoteLikes: List<com.example.data.network.SupabasePostLike>,
+        remoteComments: List<SocialComment>
+    ) {
+        val blockedIds = dao.getBlockedUserIds().map { it.lowercase(Locale.US) }.toSet()
+        val userMap = users.associateBy { it.userId.lowercase(Locale.US) }
+
+        // 1. Reconcile follows from public.follows
+        if (remoteFollows != null) {
+            val localRelations = dao.getAllSocialRelations()
+            val remoteKeys = remoteFollows.map { "${it.followerId.lowercase(Locale.US)}|${it.followingId.lowercase(Locale.US)}" }.toSet()
+            for (rel in localRelations) {
+                val key = "${rel.followerId.lowercase(Locale.US)}|${rel.followingId.lowercase(Locale.US)}"
+                if (!remoteKeys.contains(key)) {
+                    dao.deleteSocialRelation(rel.followerId, rel.followingId)
+                }
+            }
+            if (remoteFollows.isNotEmpty()) {
+                dao.upsertSocialRelations(
+                    remoteFollows.map { SocialRelationEntity(it.followerId, it.followingId, it.timestampMs) }
+                )
+            }
+            for (rel in remoteFollows) {
+                if (!rel.followerId.equals(currentUser.userId, true) &&
+                    rel.followingId.equals(currentUser.userId, true) &&
+                    !blockedIds.contains(rel.followerId.lowercase(Locale.US))
+                ) {
+                    val actionKey = "supa_follow_${rel.followerId.lowercase(Locale.US)}_${rel.followingId.lowercase(Locale.US)}"
+                    if (processedSocialActionIds.add(actionKey)) {
+                        val inserted = dao.markSocialActionApplied(AppliedSocialActionEntity(actionKey))
+                        if (inserted != -1L && baselineLoaded) {
+                            val actorName = userMap[rel.followerId.lowercase(Locale.US)]?.name ?: rel.followerId
+                            emitActivityNotification(
+                                ActivityNotification(
+                                    id = actionKey,
+                                    type = ActivityType.FOLLOW,
+                                    actorId = rel.followerId,
+                                    actorName = actorName,
+                                    postSnippet = "Started following you",
+                                    timestampMs = rel.timestampMs
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply user follow counts + recalculate authoritative local relations
+        for ((uid, counts) in followCounts) {
+            val existing = dao.getProfileExtra(uid)?.toDomain() ?: UserProfileExtras(userId = uid)
+            dao.upsertProfileExtra(
+                ProfileExtraEntity.fromDomain(
+                    existing.copy(
+                        followersCount = maxOf(existing.followersCount, counts.first),
+                        followingCount = maxOf(existing.followingCount, counts.second)
+                    )
+                )
+            )
+        }
+        recalculateFollowExtras(currentUser.userId)
+
+        // 2. Reconcile likes from public.post_likes
+        if (remoteLikes.isNotEmpty()) {
+            val likesByPost = remoteLikes.groupBy { it.postId }
+            for ((postId, likes) in likesByPost) {
+                val post = dao.getPostById(postId)?.toDomain() ?: continue
+                val likedByMe = likes.any { it.userId.equals(currentUser.userId, true) }
+                dao.upsertSocialPost(
+                    SocialPostEntity.fromDomain(
+                        post.copy(
+                            likeCount = maxOf(post.likeCount, likes.size),
+                            isLikedByMe = post.isLikedByMe || likedByMe
+                        )
+                    )
+                )
+                if (post.authorId.equals(currentUser.userId, true)) {
+                    for (like in likes) {
+                        if (!like.userId.equals(currentUser.userId, true) &&
+                            !blockedIds.contains(like.userId.lowercase(Locale.US))
+                        ) {
+                            val actionKey = "supa_like_${postId}_${like.userId.lowercase(Locale.US)}"
+                            if (processedSocialActionIds.add(actionKey)) {
+                                val inserted = dao.markSocialActionApplied(AppliedSocialActionEntity(actionKey))
+                                if (inserted != -1L && baselineLoaded) {
+                                    val actorName = userMap[like.userId.lowercase(Locale.US)]?.name ?: like.userId
+                                    emitActivityNotification(
+                                        ActivityNotification(
+                                            id = actionKey,
+                                            type = ActivityType.LIKE,
+                                            actorId = like.userId,
+                                            actorName = actorName,
+                                            postId = postId,
+                                            postSnippet = post.caption.take(48),
+                                            timestampMs = like.timestampMs
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Reconcile comments from public.post_comments
+        if (remoteComments.isNotEmpty()) {
+            dao.insertComments(remoteComments.map { SocialCommentEntity.fromDomain(it) })
+            val commentsByPost = remoteComments.groupBy { it.postId }
+            for ((postId, cmts) in commentsByPost) {
+                val post = dao.getPostById(postId)?.toDomain() ?: continue
+                if (cmts.size > post.commentCount) {
+                    dao.upsertSocialPost(
+                        SocialPostEntity.fromDomain(post.copy(commentCount = cmts.size))
+                    )
+                }
+                if (post.authorId.equals(currentUser.userId, true)) {
+                    for (cmt in cmts) {
+                        if (!cmt.authorId.equals(currentUser.userId, true) &&
+                            !blockedIds.contains(cmt.authorId.lowercase(Locale.US))
+                        ) {
+                            val actionKey = "supa_cmt_${cmt.id}"
+                            if (processedSocialActionIds.add(actionKey) && processedSocialActionIds.add(cmt.id)) {
+                                val inserted = dao.markSocialActionApplied(AppliedSocialActionEntity(actionKey))
+                                dao.markSocialActionApplied(AppliedSocialActionEntity(cmt.id))
+                                if (inserted != -1L && baselineLoaded) {
+                                    emitActivityNotification(
+                                        ActivityNotification(
+                                            id = actionKey,
+                                            type = ActivityType.COMMENT,
+                                            actorId = cmt.authorId,
+                                            actorName = cmt.authorName,
+                                            postId = postId,
+                                            postSnippet = cmt.text.take(60),
+                                            timestampMs = cmt.timestampMs
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun recalculateFollowExtras(currentUserId: String?) {
+        val allRelations = dao.getAllSocialRelations()
+        val followersMap = allRelations.groupBy { it.followingId }
+        val followingMap = allRelations.groupBy { it.followerId }
+        val myFollowedSet = if (!currentUserId.isNullOrBlank()) {
+            allRelations
+                .filter { it.followerId.equals(currentUserId, ignoreCase = true) }
+                .map { it.followingId.lowercase(Locale.US) }
+                .toSet()
+        } else {
+            emptySet()
+        }
+
+        val knownIds = (followersMap.keys + followingMap.keys + dao.getAllUsers().map { it.userId }).distinct()
+        for (uid in knownIds) {
+            val fCount = followersMap.entries
+                .filter { it.key.equals(uid, ignoreCase = true) }
+                .sumOf { it.value.size }
+            val ingCount = followingMap.entries
+                .filter { it.key.equals(uid, ignoreCase = true) }
+                .sumOf { it.value.size }
+            val existing = dao.getProfileExtra(uid)?.toDomain() ?: UserProfileExtras(userId = uid)
+            val followedByMe = myFollowedSet.contains(uid.lowercase(Locale.US))
+            if (existing.followersCount != fCount || existing.followingCount != ingCount || existing.isFollowedByMe != followedByMe) {
+                dao.upsertProfileExtra(
+                    ProfileExtraEntity.fromDomain(
+                        existing.copy(
+                            followersCount = fCount,
+                            followingCount = ingCount,
+                            isFollowedByMe = followedByMe
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun emitActivityNotification(item: ActivityNotification) {
+        dao.insertActivityNotification(ActivityNotificationEntity.fromDomain(item))
+        _inAppNotifications.tryEmit(item)
+        notificationHelper.showSocialActivityNotification(item)
     }
 
     private fun mergeUserLists(
@@ -1020,6 +1400,21 @@ class ChatRepository(
             postId = postId
         )
         recordActionId(action.actionId)
+        scope.launch {
+            if (supabaseClient.isConfigured()) {
+                if (nowLiked) {
+                    supabaseClient.upsertPostLike(postId, me.userId)
+                } else {
+                    supabaseClient.deletePostLike(postId, me.userId)
+                }
+                supabaseClient.updatePostEngagement(
+                    postId = postId,
+                    likes = updated.likeCount,
+                    comments = updated.commentCount,
+                    shares = updated.shareCount
+                )
+            }
+        }
         sendSocialWireEnvelope(me.userId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
     }
 
@@ -1068,6 +1463,19 @@ class ChatRepository(
             timestampMs = now
         )
         recordActionId(action.actionId)
+        scope.launch {
+            if (supabaseClient.isConfigured()) {
+                supabaseClient.upsertPostComment(comment)
+                if (existing != null) {
+                    supabaseClient.updatePostEngagement(
+                        postId = postId,
+                        likes = existing.likeCount,
+                        comments = existing.commentCount + 1,
+                        shares = existing.shareCount
+                    )
+                }
+            }
+        }
         sendSocialWireEnvelope(me.userId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
     }
 
@@ -1098,6 +1506,17 @@ class ChatRepository(
             repostedFromName = original.authorName
         )
         dao.upsertSocialPost(SocialPostEntity.fromDomain(repost))
+        scope.launch {
+            if (supabaseClient.isConfigured()) {
+                supabaseClient.upsertSocialPost(repost)
+                supabaseClient.updatePostEngagement(
+                    postId = original.id,
+                    likes = original.likeCount,
+                    comments = original.commentCount,
+                    shares = original.shareCount + 1
+                )
+            }
+        }
         sendSocialWireEnvelope(
             me.userId,
             BROADCAST_TARGET_ID,
@@ -1130,33 +1549,29 @@ class ChatRepository(
         val nowFollowing = !targetExtra.isFollowedByMe
         val delta = if (nowFollowing) 1 else -1
 
+        val nowMs = System.currentTimeMillis()
         if (nowFollowing) {
             dao.upsertSocialRelation(
                 SocialRelationEntity(
                     followerId = me.userId,
                     followingId = targetUserId,
-                    timestampMs = System.currentTimeMillis()
+                    timestampMs = nowMs
                 )
             )
         } else {
             dao.deleteSocialRelation(followerId = me.userId, followingId = targetUserId)
         }
 
-        dao.upsertProfileExtra(
-            ProfileExtraEntity.fromDomain(
-                targetExtra.copy(
-                    isFollowedByMe = nowFollowing,
-                    followersCount = (targetExtra.followersCount + delta).coerceAtLeast(0)
-                )
-            )
+        val updatedTargetExtra = targetExtra.copy(
+            isFollowedByMe = nowFollowing,
+            followersCount = (targetExtra.followersCount + delta).coerceAtLeast(0)
         )
-        dao.upsertProfileExtra(
-            ProfileExtraEntity.fromDomain(
-                myExtra.copy(
-                    followingCount = (myExtra.followingCount + delta).coerceAtLeast(0)
-                )
-            )
+        val updatedMyExtra = myExtra.copy(
+            followingCount = (myExtra.followingCount + delta).coerceAtLeast(0)
         )
+        dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedTargetExtra))
+        dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedMyExtra))
+        recalculateFollowExtras(me.userId)
 
         val action = SocialActionEnvelope(
             actionId = "act_${UUID.randomUUID()}",
@@ -1175,6 +1590,25 @@ class ChatRepository(
                 }.toString()
                 api.followAction(json.toRequestBody(jsonMediaType))
             }
+            if (supabaseClient.isConfigured()) {
+                if (nowFollowing) {
+                    supabaseClient.upsertFollow(me.userId, targetUserId, nowMs)
+                } else {
+                    supabaseClient.deleteFollow(me.userId, targetUserId)
+                }
+                val refreshedTarget = dao.getProfileExtra(targetUserId)?.toDomain() ?: updatedTargetExtra
+                val refreshedMe = dao.getProfileExtra(me.userId)?.toDomain() ?: updatedMyExtra
+                supabaseClient.updateUserFollowCounts(
+                    targetUserId,
+                    refreshedTarget.followersCount,
+                    refreshedTarget.followingCount
+                )
+                supabaseClient.updateUserFollowCounts(
+                    me.userId,
+                    refreshedMe.followersCount,
+                    refreshedMe.followingCount
+                )
+            }
         }
         sendSocialWireEnvelope(me.userId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
     }
@@ -1185,17 +1619,13 @@ class ChatRepository(
 
         dao.deleteSocialRelation(followerId = followerUserId, followingId = me.userId)
         val myExtra = dao.getProfileExtra(me.userId)?.toDomain() ?: UserProfileExtras(userId = me.userId)
-        dao.upsertProfileExtra(
-            ProfileExtraEntity.fromDomain(
-                myExtra.copy(followersCount = (myExtra.followersCount - 1).coerceAtLeast(0))
-            )
-        )
+        val updatedMyExtra = myExtra.copy(followersCount = (myExtra.followersCount - 1).coerceAtLeast(0))
+        dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedMyExtra))
+
         val followerExtra = dao.getProfileExtra(followerUserId)?.toDomain() ?: UserProfileExtras(userId = followerUserId)
-        dao.upsertProfileExtra(
-            ProfileExtraEntity.fromDomain(
-                followerExtra.copy(followingCount = (followerExtra.followingCount - 1).coerceAtLeast(0))
-            )
-        )
+        val updatedFollowerExtra = followerExtra.copy(followingCount = (followerExtra.followingCount - 1).coerceAtLeast(0))
+        dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedFollowerExtra))
+        recalculateFollowExtras(me.userId)
 
         val action = SocialActionEnvelope(
             actionId = "rmf_${UUID.randomUUID()}",
@@ -1205,6 +1635,15 @@ class ChatRepository(
             targetUserId = followerUserId
         )
         recordActionId(action.actionId)
+        scope.launch {
+            if (supabaseClient.isConfigured()) {
+                supabaseClient.deleteFollow(followerId = followerUserId, followingId = me.userId)
+                val refreshedMe = dao.getProfileExtra(me.userId)?.toDomain() ?: updatedMyExtra
+                val refreshedFollower = dao.getProfileExtra(followerUserId)?.toDomain() ?: updatedFollowerExtra
+                supabaseClient.updateUserFollowCounts(me.userId, refreshedMe.followersCount, refreshedMe.followingCount)
+                supabaseClient.updateUserFollowCounts(followerUserId, refreshedFollower.followersCount, refreshedFollower.followingCount)
+            }
+        }
         sendSocialWireEnvelope(me.userId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
     }
 
@@ -1242,6 +1681,7 @@ class ChatRepository(
         }
         dao.deleteSocialRelation(followerId = me.userId, followingId = cleanId)
         dao.deleteSocialRelation(followerId = cleanId, followingId = me.userId)
+        recalculateFollowExtras(me.userId)
 
         scope.launch {
             runCatching {
@@ -1251,6 +1691,11 @@ class ChatRepository(
                     put("blocked_user_id", cleanId)
                 }.toString()
                 api.blockUser(json.toRequestBody(jsonMediaType))
+            }
+            if (supabaseClient.isConfigured()) {
+                supabaseClient.upsertBlock(me.userId, cleanId, targetName)
+                supabaseClient.deleteFollow(me.userId, cleanId)
+                supabaseClient.deleteFollow(cleanId, me.userId)
             }
         }
     }
@@ -1269,6 +1714,9 @@ class ChatRepository(
                     put("blocked_user_id", cleanId)
                 }.toString()
                 api.unblockUser(json.toRequestBody(jsonMediaType))
+            }
+            if (supabaseClient.isConfigured()) {
+                supabaseClient.deleteBlock(me.userId, cleanId)
             }
         }
     }
@@ -1451,17 +1899,15 @@ class ChatRepository(
                         )
                     )
                     if (isLike && !isMine && !isActorBlocked && post.authorId.equals(me.userId, ignoreCase = true)) {
-                        dao.insertActivityNotification(
-                            ActivityNotificationEntity.fromDomain(
-                                ActivityNotification(
-                                    id = action.actionId,
-                                    type = ActivityType.LIKE,
-                                    actorId = action.actorId,
-                                    actorName = action.actorName,
-                                    postId = post.id,
-                                    postSnippet = post.caption.take(48),
-                                    timestampMs = action.timestampMs
-                                )
+                        emitActivityNotification(
+                            ActivityNotification(
+                                id = action.actionId,
+                                type = ActivityType.LIKE,
+                                actorId = action.actorId,
+                                actorName = action.actorName,
+                                postId = post.id,
+                                postSnippet = post.caption.take(48),
+                                timestampMs = action.timestampMs
                             )
                         )
                     }
@@ -1490,17 +1936,15 @@ class ChatRepository(
                             )
                         )
                         if (!isMine && !isActorBlocked && post.authorId.equals(me.userId, ignoreCase = true)) {
-                            dao.insertActivityNotification(
-                                ActivityNotificationEntity.fromDomain(
-                                    ActivityNotification(
-                                        id = action.actionId,
-                                        type = ActivityType.COMMENT,
-                                        actorId = action.actorId,
-                                        actorName = action.actorName,
-                                        postId = post.id,
-                                        postSnippet = action.payloadText.take(60),
-                                        timestampMs = action.timestampMs
-                                    )
+                            emitActivityNotification(
+                                ActivityNotification(
+                                    id = action.actionId,
+                                    type = ActivityType.COMMENT,
+                                    actorId = action.actorId,
+                                    actorName = action.actorName,
+                                    postId = post.id,
+                                    postSnippet = action.payloadText.take(60),
+                                    timestampMs = action.timestampMs
                                 )
                             )
                         }
@@ -1518,17 +1962,15 @@ class ChatRepository(
                         )
                     )
                     if (!isMine && !isActorBlocked && post.authorId.equals(me.userId, ignoreCase = true)) {
-                        dao.insertActivityNotification(
-                            ActivityNotificationEntity.fromDomain(
-                                ActivityNotification(
-                                    id = action.actionId,
-                                    type = ActivityType.REPOST,
-                                    actorId = action.actorId,
-                                    actorName = action.actorName,
-                                    postId = post.id,
-                                    postSnippet = action.payloadText.take(48),
-                                    timestampMs = action.timestampMs
-                                )
+                        emitActivityNotification(
+                            ActivityNotification(
+                                id = action.actionId,
+                                type = ActivityType.REPOST,
+                                actorId = action.actorId,
+                                actorName = action.actorName,
+                                postId = post.id,
+                                postSnippet = action.payloadText.take(48),
+                                timestampMs = action.timestampMs
                             )
                         )
                     }
@@ -1579,16 +2021,14 @@ class ChatRepository(
                     if (isFollow && !isMine && !isActorBlocked &&
                         action.targetUserId.equals(me.userId, ignoreCase = true)
                     ) {
-                        dao.insertActivityNotification(
-                            ActivityNotificationEntity.fromDomain(
-                                ActivityNotification(
-                                    id = action.actionId,
-                                    type = ActivityType.FOLLOW,
-                                    actorId = action.actorId,
-                                    actorName = action.actorName,
-                                    postSnippet = "Started following you",
-                                    timestampMs = action.timestampMs
-                                )
+                        emitActivityNotification(
+                            ActivityNotification(
+                                id = action.actionId,
+                                type = ActivityType.FOLLOW,
+                                actorId = action.actorId,
+                                actorName = action.actorName,
+                                postSnippet = "Started following you",
+                                timestampMs = action.timestampMs
                             )
                         )
                     }
@@ -1674,6 +2114,10 @@ class ChatRepository(
     }
 
     suspend fun logoutAndResetDeviceLock() {
+        val oldUserId = _session.value?.userId
+        if (!oldUserId.isNullOrBlank() && supabaseClient.isConfigured()) {
+            runCatching { supabaseClient.updateUserPresence(oldUserId, online = false) }
+        }
         stopPolling()
         stopLiveLocationSharing()
         signalingClient.disconnect()
@@ -1707,6 +2151,25 @@ class ChatRepository(
                 status = MessageDeliveryStatus.READ.name
             )
             return
+        }
+        if (envelope.type == "offer" && !envelope.sender.equals(currentUser.userId, ignoreCase = true)) {
+            val callKey = "call_${envelope.signalId}"
+            if (processedSocialActionIds.add(callKey)) {
+                dao.markSocialActionApplied(AppliedSocialActionEntity(callKey))
+                val callerName = dao.getUserById(envelope.sender)?.name
+                    ?: envelope.senderName?.takeIf { it.isNotBlank() }
+                    ?: envelope.sender
+                emitActivityNotification(
+                    ActivityNotification(
+                        id = callKey,
+                        type = ActivityType.CALL,
+                        actorId = envelope.sender,
+                        actorName = callerName,
+                        postSnippet = if (envelope.isVideo) "Incoming video call" else "Incoming audio call",
+                        timestampMs = envelope.timestampMs
+                    )
+                )
+            }
         }
         webRTCClient.onIncomingSignal(envelope)
     }

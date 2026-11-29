@@ -13,34 +13,62 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.ActivityNotification
+import com.example.data.model.ActivityType
 import com.example.data.model.SocialMediaType
 import com.example.notifications.ChatNotificationHelper
 import com.example.ui.AppTab
@@ -57,6 +85,7 @@ import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.ProfileSettingsScreen
 import com.example.ui.screens.ReelsScreen
 import com.example.ui.theme.HelloSirTheme
+import kotlinx.coroutines.delay
 
 private data class PendingOutgoingCall(
     val userId: String,
@@ -83,6 +112,10 @@ class MainActivity : ComponentActivity() {
                 }
                 var pendingAcceptVideo by remember { mutableStateOf<Boolean?>(null) }
                 var pendingOutgoingCall by remember { mutableStateOf<PendingOutgoingCall?>(null) }
+                var bannerNotification by remember { mutableStateOf<ActivityNotification?>(null) }
+                val isFullscreenCall by rememberUpdatedState(
+                    uiState.callState.isActive && !uiState.isCallScreenMinimized
+                )
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
@@ -165,6 +198,22 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     viewModel.toastEvents.collect { msg ->
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+
+                LaunchedEffect(Unit) {
+                    viewModel.inAppNotifications.collect { item ->
+                        if (item.type != ActivityType.CALL || !isFullscreenCall) {
+                            bannerNotification = item
+                        }
+                    }
+                }
+
+                LaunchedEffect(bannerNotification?.id) {
+                    val active = bannerNotification ?: return@LaunchedEffect
+                    delay(4_000L)
+                    if (bannerNotification?.id == active.id) {
+                        bannerNotification = null
                     }
                 }
 
@@ -479,6 +528,27 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                     }
+
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = bannerNotification != null && !uiState.showActivityFeed,
+                                        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                                        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .statusBarsPadding()
+                                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    ) {
+                                        bannerNotification?.let { activeBanner ->
+                                            InAppActivityBanner(
+                                                item = activeBanner,
+                                                onClick = {
+                                                    bannerNotification = null
+                                                    viewModel.openActivityFeed()
+                                                },
+                                                onDismiss = { bannerNotification = null }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -499,6 +569,10 @@ class MainActivity : ComponentActivity() {
             viewModel.reopenCallScreen()
             return
         }
+        if (intent?.getBooleanExtra(ChatNotificationHelper.EXTRA_OPEN_ACTIVITY, false) == true) {
+            viewModel.openActivityFeed()
+            return
+        }
         val target = intent?.getStringExtra(ChatNotificationHelper.EXTRA_CHAT_TARGET)
         if (!target.isNullOrBlank()) {
             viewModel.selectTarget(target)
@@ -513,6 +587,82 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
         } else {
             true
+        }
+    }
+}
+
+@Composable
+private fun InAppActivityBanner(
+    item: ActivityNotification,
+    onClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val (icon, tint, summary) = when (item.type) {
+        ActivityType.FOLLOW -> Triple(Icons.Rounded.PersonAdd, Color(0xFF2563EB), "started following you")
+        ActivityType.LIKE -> Triple(Icons.Rounded.Favorite, Color(0xFFEF4444), "liked your post")
+        ActivityType.COMMENT -> Triple(Icons.Rounded.ChatBubble, Color(0xFF0D6E5E), "commented: ${item.postSnippet}")
+        ActivityType.REPOST -> Triple(Icons.Rounded.Repeat, Color(0xFFD96133), "reposted your post")
+        ActivityType.CALL -> Triple(Icons.Rounded.Call, Color(0xFF16A34A), item.postSnippet.ifBlank { "Incoming call" })
+    }
+    val actorLabel = item.actorName.ifBlank { item.actorId }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        tonalElevation = 8.dp,
+        shadowElevation = 8.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("in_app_activity_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = tint.copy(alpha = 0.16f),
+                modifier = Modifier.size(36.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = actorLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss notification",
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }

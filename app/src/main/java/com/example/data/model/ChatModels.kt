@@ -228,7 +228,8 @@ enum class ActivityType {
     LIKE,
     COMMENT,
     FOLLOW,
-    REPOST
+    REPOST,
+    CALL
 }
 
 data class ActivityNotification(
