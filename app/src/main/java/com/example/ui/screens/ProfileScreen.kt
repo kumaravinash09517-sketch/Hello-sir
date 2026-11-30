@@ -123,7 +123,7 @@ fun ProfileScreen(
         uiState.users.firstOrNull { it.userId.equals(targetUserId, ignoreCase = true) }
     }
     val displayName = if (isMe) currentSession.name else matchedUser?.name ?: targetUserId
-    val extras = uiState.profileExtras[targetUserId] ?: UserProfileExtras(userId = targetUserId)
+    val extras = uiState.profileExtraFor(targetUserId) ?: UserProfileExtras(userId = targetUserId)
     val avatarUrl = matchedUser?.avatarUrl
     val isTargetBlocked = !isMe && uiState.isUserBlocked(targetUserId)
 
@@ -137,9 +137,9 @@ fun ProfileScreen(
     val displayedFollowingCount = maxOf(extras.followingCount, followingList.size)
 
     val userPosts = remember(uiState.socialPosts, targetUserId) {
-        val cleanTarget = targetUserId.trim()
+        val cleanTarget = targetUserId.trim().removePrefix("@")
         uiState.socialPosts
-            .filter { it.authorId.trim().equals(cleanTarget, ignoreCase = true) }
+            .filter { it.authorId.trim().removePrefix("@").equals(cleanTarget, ignoreCase = true) }
             .sortedByDescending { it.timestampMs }
     }
     val userReels = remember(userPosts) {
@@ -836,8 +836,11 @@ private fun FollowListBottomSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(activeList, key = { it.userId }) { user ->
-                            val isSelfRow = user.userId.equals(currentUserId, ignoreCase = true)
-                            val isFollowed = profileExtras[user.userId]?.isFollowedByMe == true
+                            val cleanUid = user.userId.trim().removePrefix("@")
+                            val isSelfRow = cleanUid.equals(currentUserId.trim().removePrefix("@"), ignoreCase = true)
+                            val isFollowed = (profileExtras[cleanUid] ?: profileExtras.entries.firstOrNull {
+                                it.key.trim().removePrefix("@").equals(cleanUid, ignoreCase = true)
+                            }?.value)?.isFollowedByMe == true
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

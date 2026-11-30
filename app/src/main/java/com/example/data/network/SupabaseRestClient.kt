@@ -48,6 +48,57 @@ class SupabaseRestClient(
         return this
     }
 
+    private fun executeGetWithFallback(key: String, vararg candidateUrls: String): String? {
+        for (url in candidateUrls) {
+            val req = Request.Builder()
+                .url(url)
+                .withSupabaseHeaders(key)
+                .get()
+                .build()
+            val body = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else null
+                }
+            }.getOrNull()
+            if (body != null) return body
+        }
+        return null
+    }
+
+    private fun executePostWithFallback(
+        key: String,
+        prefer: String,
+        conflictUrl: String,
+        plainUrl: String?,
+        payloads: List<String>
+    ): Boolean {
+        for (payload in payloads) {
+            val req = Request.Builder()
+                .url(conflictUrl)
+                .withSupabaseHeaders(key, prefer)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            val ok = runCatching {
+                httpClient.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        if (plainUrl != null) {
+            for (payload in payloads) {
+                val req = Request.Builder()
+                    .url(plainUrl)
+                    .withSupabaseHeaders(key, "return=minimal")
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .build()
+                val ok = runCatching {
+                    httpClient.newCall(req).execute().use { it.isSuccessful || it.code == 409 }
+                }.getOrDefault(false)
+                if (ok) return true
+            }
+        }
+        return false
+    }
+
     // ==================== Users (public.users) ====================
 
     suspend fun upsertUserProfile(
@@ -60,12 +111,13 @@ class SupabaseRestClient(
         online: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || userId.isBlank()) return@withContext false
+        val cleanId = userId.trim().removePrefix("@")
+        if (key.isEmpty() || cleanId.isBlank()) return@withContext false
 
         val now = System.currentTimeMillis()
-        val payload = JSONObject().apply {
-            put("user_id", userId.trim())
-            put("name", name.trim().ifBlank { userId.trim() })
+        val fullPayload = JSONObject().apply {
+            put("user_id", cleanId)
+            put("name", name.trim().ifBlank { cleanId })
             if (phone.isNotBlank()) put("phone", phone.trim())
             if (deviceId.isNotBlank()) put("device_id", deviceId.trim())
             if (bio.isNotBlank()) put("bio", bio.trim())
@@ -74,21 +126,27 @@ class SupabaseRestClient(
             put("status", if (online) "online" else "offline")
             put("last_seen", now)
         }.toString()
+        val minimalPayload = JSONObject().apply {
+            put("user_id", cleanId)
+            put("name", name.trim().ifBlank { cleanId })
+            if (bio.isNotBlank()) put("bio", bio.trim())
+            if (avatarUrl.isNotBlank()) put("avatar_url", avatarUrl.trim())
+            put("online", online)
+            put("last_seen", now)
+        }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}users?on_conflict=user_id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}users?on_conflict=user_id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}users",
+            payloads = listOf(fullPayload, minimalPayload)
+        )
     }
 
     suspend fun updateUserPresence(userId: String, online: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        val cleanId = userId.trim()
+        val cleanId = userId.trim().removePrefix("@")
         if (key.isEmpty() || cleanId.isEmpty()) return@withContext false
 
         val payload = JSONObject().apply {
@@ -99,7 +157,7 @@ class SupabaseRestClient(
 
         val encodedId = Uri.encode(cleanId)
         val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}users?user_id=eq.$encodedId")
+            .url("${BackendConfig.SUPABASE_REST_URL}users?user_id=ilike.$encodedId")
             .withSupabaseHeaders(key, "return=minimal")
             .patch(payload.toRequestBody(jsonMediaType))
             .build()
@@ -115,7 +173,7 @@ class SupabaseRestClient(
         followingCount: Int
     ): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        val cleanId = userId.trim()
+        val cleanId = userId.trim().removePrefix("@")
         if (key.isEmpty() || cleanId.isEmpty()) return@withContext false
 
         val payload = JSONObject().apply {
@@ -125,7 +183,7 @@ class SupabaseRestClient(
 
         val encodedId = Uri.encode(cleanId)
         val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}users?user_id=eq.$encodedId")
+            .url("${BackendConfig.SUPABASE_REST_URL}users?user_id=ilike.$encodedId")
             .withSupabaseHeaders(key, "return=minimal")
             .patch(payload.toRequestBody(jsonMediaType))
             .build()
@@ -139,17 +197,11 @@ class SupabaseRestClient(
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty()) return@withContext null
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}users?select=*&order=last_seen.desc&limit=500")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string().orEmpty()
-            }
-        }.getOrNull()
+        executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}users?select=*&order=last_seen.desc&limit=500",
+            "${BackendConfig.SUPABASE_REST_URL}users?select=*&limit=500"
+        )
     }
 
     suspend fun fetchUsers(): List<ChatUser> {
@@ -204,14 +256,15 @@ class SupabaseRestClient(
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty()) return@withContext false
 
+        val cleanAuthorId = post.authorId.trim().removePrefix("@")
         val compactB64 = if (post.mediaUri.startsWith("http", ignoreCase = true) && post.inlineImageBase64.length > 16_000) {
             ""
         } else {
             post.inlineImageBase64
         }
-        val payload = JSONObject().apply {
+        val fullPayload = JSONObject().apply {
             put("id", post.id)
-            put("author_id", post.authorId)
+            put("author_id", cleanAuthorId)
             put("author_name", post.authorName)
             put("media_type", post.mediaType.name)
             put("media_uri", post.mediaUri)
@@ -223,15 +276,42 @@ class SupabaseRestClient(
             post.repostedFromName?.let { put("repost_from", it) }
         }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}posts?on_conflict=id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
+        val corePayload = JSONObject().apply {
+            put("id", post.id)
+            put("author_id", cleanAuthorId)
+            put("author_name", post.authorName)
+            put("media_type", post.mediaType.name)
+            put("media_uri", post.mediaUri)
+            put("caption", post.caption)
+            put("timestamp_ms", post.timestampMs)
+        }.toString()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        val mediaUrlPayload = JSONObject().apply {
+            put("id", post.id)
+            put("author_id", cleanAuthorId)
+            put("author_name", post.authorName)
+            put("media_type", post.mediaType.name)
+            put("media_url", post.mediaUri)
+            put("caption", post.caption)
+            put("timestamp_ms", post.timestampMs)
+        }.toString()
+
+        val minimalPayload = JSONObject().apply {
+            put("id", post.id)
+            put("author_id", cleanAuthorId)
+            put("author_name", post.authorName)
+            put("media_type", post.mediaType.name)
+            put("media_uri", post.mediaUri)
+            put("caption", post.caption)
+        }.toString()
+
+        executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}posts?on_conflict=id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}posts",
+            payloads = listOf(fullPayload, corePayload, mediaUrlPayload, minimalPayload)
+        )
     }
 
     suspend fun updatePostEngagement(
@@ -264,17 +344,12 @@ class SupabaseRestClient(
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty()) return@withContext null
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}posts?select=*&order=timestamp_ms.desc&limit=150")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string().orEmpty()
-            }
-        }.getOrNull()
+        executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}posts?select=*&order=timestamp_ms.desc&limit=200",
+            "${BackendConfig.SUPABASE_REST_URL}posts?select=*&order=created_at.desc&limit=200",
+            "${BackendConfig.SUPABASE_REST_URL}posts?select=*&limit=200"
+        )
     }
 
     suspend fun fetchSocialPosts(): List<SocialPost> {
@@ -288,18 +363,14 @@ class SupabaseRestClient(
         if (key.isEmpty() || cleanId.isEmpty()) return@withContext emptyList()
 
         val encoded = Uri.encode(cleanId)
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}posts?select=*&author_id=ilike.$encoded&order=timestamp_ms.desc&limit=60")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}posts?select=*&author_id=ilike.$encoded&order=timestamp_ms.desc&limit=80",
+            "${BackendConfig.SUPABASE_REST_URL}posts?select=*&author_id=ilike.$encoded&limit=80",
+            "${BackendConfig.SUPABASE_REST_URL}posts?select=*&user_id=ilike.$encoded&limit=80"
+        ) ?: return@withContext emptyList()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                BackendJsonParser.parseSocialPosts(resp.body?.string().orEmpty())
-            }
-        }.getOrDefault(emptyList())
+        BackendJsonParser.parseSocialPosts(raw)
     }
 
     // ==================== Follows (public.follows) ====================
@@ -310,33 +381,40 @@ class SupabaseRestClient(
         timestampMs: Long = System.currentTimeMillis()
     ): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || followerId.isBlank() || followingId.isBlank()) return@withContext false
+        val cleanFollower = followerId.trim().removePrefix("@")
+        val cleanFollowing = followingId.trim().removePrefix("@")
+        if (key.isEmpty() || cleanFollower.isBlank() || cleanFollowing.isBlank()) return@withContext false
 
-        val payload = JSONObject().apply {
-            put("follower_id", followerId.trim())
-            put("following_id", followingId.trim())
+        val fullPayload = JSONObject().apply {
+            put("follower_id", cleanFollower)
+            put("following_id", cleanFollowing)
             put("timestamp_ms", timestampMs)
         }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}follows?on_conflict=follower_id,following_id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
+        val corePayload = JSONObject().apply {
+            put("follower_id", cleanFollower)
+            put("following_id", cleanFollowing)
+        }.toString()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}follows?on_conflict=follower_id,following_id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}follows",
+            payloads = listOf(fullPayload, corePayload)
+        )
     }
 
     suspend fun deleteFollow(followerId: String, followingId: String): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || followerId.isBlank() || followingId.isBlank()) return@withContext false
+        val cleanFollower = followerId.trim().removePrefix("@")
+        val cleanFollowing = followingId.trim().removePrefix("@")
+        if (key.isEmpty() || cleanFollower.isBlank() || cleanFollowing.isBlank()) return@withContext false
 
-        val f1 = Uri.encode(followerId.trim())
-        val f2 = Uri.encode(followingId.trim())
+        val f1 = Uri.encode(cleanFollower)
+        val f2 = Uri.encode(cleanFollowing)
         val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}follows?follower_id=eq.$f1&following_id=eq.$f2")
+            .url("${BackendConfig.SUPABASE_REST_URL}follows?follower_id=ilike.$f1&following_id=ilike.$f2")
             .withSupabaseHeaders(key, "return=minimal")
             .delete()
             .build()
@@ -350,18 +428,14 @@ class SupabaseRestClient(
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty()) return@withContext null
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}follows?select=*&order=timestamp_ms.desc&limit=1000")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}follows?select=*&order=timestamp_ms.desc&limit=1000",
+            "${BackendConfig.SUPABASE_REST_URL}follows?select=*&order=created_at.desc&limit=1000",
+            "${BackendConfig.SUPABASE_REST_URL}follows?select=*&limit=1000"
+        ) ?: return@withContext null
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                parseSupabaseFollows(resp.body?.string().orEmpty())
-            }
-        }.getOrNull()
+        parseSupabaseFollows(raw)
     }
 
     suspend fun fetchFollowsForUser(userId: String): List<SocialRelation> = withContext(Dispatchers.IO) {
@@ -370,48 +444,43 @@ class SupabaseRestClient(
         if (key.isEmpty() || cleanId.isEmpty()) return@withContext emptyList()
 
         val enc = Uri.encode(cleanId)
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}follows?select=*&or=(follower_id.ilike.$enc,following_id.ilike.$enc)&limit=500")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}follows?select=*&or=(follower_id.ilike.$enc,following_id.ilike.$enc)&order=timestamp_ms.desc&limit=500",
+            "${BackendConfig.SUPABASE_REST_URL}follows?select=*&or=(follower_id.ilike.$enc,following_id.ilike.$enc)&limit=500"
+        ) ?: return@withContext emptyList()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                parseSupabaseFollows(resp.body?.string().orEmpty())
-            }
-        }.getOrDefault(emptyList())
+        parseSupabaseFollows(raw)
     }
 
     // ==================== Likes & Comments (public.post_likes, public.post_comments) ====================
 
     suspend fun upsertPostLike(postId: String, userId: String): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || postId.isBlank() || userId.isBlank()) return@withContext false
+        val cleanUser = userId.trim().removePrefix("@")
+        if (key.isEmpty() || postId.isBlank() || cleanUser.isBlank()) return@withContext false
 
         val payload = JSONObject().apply {
             put("post_id", postId.trim())
-            put("user_id", userId.trim())
+            put("user_id", cleanUser)
         }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}post_likes?on_conflict=post_id,user_id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}post_likes?on_conflict=post_id,user_id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}post_likes",
+            payloads = listOf(payload)
+        )
     }
 
     suspend fun deletePostLike(postId: String, userId: String): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || postId.isBlank() || userId.isBlank()) return@withContext false
+        val cleanUser = userId.trim().removePrefix("@")
+        if (key.isEmpty() || postId.isBlank() || cleanUser.isBlank()) return@withContext false
 
         val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}post_likes?post_id=eq.${Uri.encode(postId)}&user_id=eq.${Uri.encode(userId)}")
+            .url("${BackendConfig.SUPABASE_REST_URL}post_likes?post_id=eq.${Uri.encode(postId)}&user_id=ilike.${Uri.encode(cleanUser)}")
             .withSupabaseHeaders(key, "return=minimal")
             .delete()
             .build()
@@ -425,60 +494,56 @@ class SupabaseRestClient(
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty()) return@withContext emptyList()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}post_likes?select=post_id,user_id,created_at&order=created_at.desc&limit=300")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}post_likes?select=post_id,user_id,created_at&order=created_at.desc&limit=300",
+            "${BackendConfig.SUPABASE_REST_URL}post_likes?select=*&limit=300"
+        ) ?: return@withContext emptyList()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                parseSupabasePostLikes(resp.body?.string().orEmpty())
-            }
-        }.getOrDefault(emptyList())
+        parseSupabasePostLikes(raw)
     }
 
     suspend fun upsertPostComment(comment: SocialComment): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty() || comment.postId.isBlank()) return@withContext false
 
-        val payload = JSONObject().apply {
+        val fullPayload = JSONObject().apply {
             put("id", comment.id)
             put("post_id", comment.postId)
-            put("author_id", comment.authorId)
+            put("author_id", comment.authorId.trim().removePrefix("@"))
             put("author_name", comment.authorName)
             put("text", comment.text)
             put("timestamp_ms", comment.timestampMs)
         }.toString()
+        val corePayload = JSONObject().apply {
+            put("id", comment.id)
+            put("post_id", comment.postId)
+            put("author_id", comment.authorId.trim().removePrefix("@"))
+            put("author_name", comment.authorName)
+            put("text", comment.text)
+        }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}post_comments?on_conflict=id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}post_comments?on_conflict=id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}post_comments",
+            payloads = listOf(fullPayload, corePayload)
+        )
     }
 
     suspend fun fetchRecentPostComments(): List<SocialComment> = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty()) return@withContext emptyList()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}post_comments?select=*&order=timestamp_ms.desc&limit=300")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}post_comments?select=*&order=timestamp_ms.desc&limit=300",
+            "${BackendConfig.SUPABASE_REST_URL}post_comments?select=*&order=created_at.desc&limit=300",
+            "${BackendConfig.SUPABASE_REST_URL}post_comments?select=*&limit=300"
+        ) ?: return@withContext emptyList()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                parseSupabasePostComments(resp.body?.string().orEmpty())
-            }
-        }.getOrDefault(emptyList())
+        parseSupabasePostComments(raw)
     }
 
     // ==================== Blocks (public.blocks) ====================
@@ -489,32 +554,39 @@ class SupabaseRestClient(
         blockedName: String
     ): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || userId.isBlank() || blockedUserId.isBlank()) return@withContext false
+        val cleanUser = userId.trim().removePrefix("@")
+        val cleanBlocked = blockedUserId.trim().removePrefix("@")
+        if (key.isEmpty() || cleanUser.isBlank() || cleanBlocked.isBlank()) return@withContext false
 
         val payload = JSONObject().apply {
-            put("user_id", userId.trim())
-            put("blocked_user_id", blockedUserId.trim())
-            put("blocked_name", blockedName.ifBlank { blockedUserId.trim() })
+            put("user_id", cleanUser)
+            put("blocked_user_id", cleanBlocked)
+            put("blocked_name", blockedName.ifBlank { cleanBlocked })
             put("timestamp_ms", System.currentTimeMillis())
         }.toString()
+        val corePayload = JSONObject().apply {
+            put("user_id", cleanUser)
+            put("blocked_user_id", cleanBlocked)
+            put("blocked_name", blockedName.ifBlank { cleanBlocked })
+        }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}blocks?on_conflict=user_id,blocked_user_id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}blocks?on_conflict=user_id,blocked_user_id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}blocks",
+            payloads = listOf(payload, corePayload)
+        )
     }
 
     suspend fun deleteBlock(userId: String, blockedUserId: String): Boolean = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || userId.isBlank() || blockedUserId.isBlank()) return@withContext false
+        val cleanUser = userId.trim().removePrefix("@")
+        val cleanBlocked = blockedUserId.trim().removePrefix("@")
+        if (key.isEmpty() || cleanUser.isBlank() || cleanBlocked.isBlank()) return@withContext false
 
         val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}blocks?user_id=eq.${Uri.encode(userId)}&blocked_user_id=eq.${Uri.encode(blockedUserId)}")
+            .url("${BackendConfig.SUPABASE_REST_URL}blocks?user_id=ilike.${Uri.encode(cleanUser)}&blocked_user_id=ilike.${Uri.encode(cleanBlocked)}")
             .withSupabaseHeaders(key, "return=minimal")
             .delete()
             .build()
@@ -526,20 +598,15 @@ class SupabaseRestClient(
 
     suspend fun fetchBlocksForUser(userId: String): List<BlockedUser> = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        if (key.isEmpty() || userId.isBlank()) return@withContext emptyList()
+        val cleanUser = userId.trim().removePrefix("@")
+        if (key.isEmpty() || cleanUser.isBlank()) return@withContext emptyList()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}blocks?select=*&user_id=eq.${Uri.encode(userId)}")
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}blocks?select=*&user_id=ilike.${Uri.encode(cleanUser)}"
+        ) ?: return@withContext emptyList()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                parseSupabaseBlocks(resp.body?.string().orEmpty())
-            }
-        }.getOrDefault(emptyList())
+        parseSupabaseBlocks(raw)
     }
 
     // ==================== WebRTC Signaling (public.call_signals) ====================
@@ -548,12 +615,22 @@ class SupabaseRestClient(
         val key = BackendConfig.activeSupabaseKey()
         if (key.isEmpty() || envelope.signalId.isBlank()) return@withContext false
 
-        val payload = JSONObject().apply {
+        val signalStatus = when (envelope.type.lowercase()) {
+            "offer" -> "ringing"
+            "call_accepted", "accepted", "answered", "answer" -> "accepted"
+            "call_end", "call_reject" -> "ended"
+            else -> "active"
+        }
+        val cleanSender = envelope.sender.trim().removePrefix("@")
+        val cleanReceiver = envelope.receiver.trim().removePrefix("@")
+
+        val payloadWithStatus = JSONObject().apply {
             put("signal_id", envelope.signalId)
             put("type", envelope.type)
-            put("sender_id", envelope.sender)
+            put("status", signalStatus)
+            put("sender_id", cleanSender)
             envelope.senderName?.let { put("sender_name", it) }
-            put("receiver_id", envelope.receiver)
+            put("receiver_id", cleanReceiver)
             envelope.sdp?.let { put("sdp", it) }
             put("is_video", envelope.isVideo)
             envelope.candidate?.let { put("candidate", it) }
@@ -562,36 +639,59 @@ class SupabaseRestClient(
             put("timestamp_ms", envelope.timestampMs)
         }.toString()
 
-        val req = Request.Builder()
-            .url("${BackendConfig.SUPABASE_REST_URL}call_signals?on_conflict=signal_id")
-            .withSupabaseHeaders(key, "resolution=merge-duplicates,return=minimal")
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
+        val payloadWithoutStatus = JSONObject().apply {
+            put("signal_id", envelope.signalId)
+            put("type", envelope.type)
+            put("sender_id", cleanSender)
+            envelope.senderName?.let { put("sender_name", it) }
+            put("receiver_id", cleanReceiver)
+            envelope.sdp?.let { put("sdp", it) }
+            put("is_video", envelope.isVideo)
+            envelope.candidate?.let { put("candidate", it) }
+            envelope.sdpMid?.let { put("sdp_mid", it) }
+            put("sdp_m_line_index", envelope.sdpMLineIndex)
+            put("timestamp_ms", envelope.timestampMs)
+        }.toString()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+        val sent = executePostWithFallback(
+            key = key,
+            prefer = "resolution=merge-duplicates,return=minimal",
+            conflictUrl = "${BackendConfig.SUPABASE_REST_URL}call_signals?on_conflict=signal_id",
+            plainUrl = "${BackendConfig.SUPABASE_REST_URL}call_signals",
+            payloads = listOf(payloadWithStatus, payloadWithoutStatus)
+        )
+
+        // When callee accepts or ends a call, also update the corresponding offer status in call_signals
+        if (envelope.type in setOf("call_accepted", "answer", "call_end", "call_reject") &&
+            cleanSender.isNotBlank() && cleanReceiver.isNotBlank()
+        ) {
+            val offerStatus = if (envelope.type == "call_end" || envelope.type == "call_reject") "ended" else "accepted"
+            val patchJson = JSONObject().apply { put("status", offerStatus) }.toString()
+            val patchReq = Request.Builder()
+                .url("${BackendConfig.SUPABASE_REST_URL}call_signals?type=eq.offer&sender_id=ilike.${Uri.encode(cleanReceiver)}&receiver_id=ilike.${Uri.encode(cleanSender)}")
+                .withSupabaseHeaders(key, "return=minimal")
+                .patch(patchJson.toRequestBody(jsonMediaType))
+                .build()
+            runCatching { httpClient.newCall(patchReq).execute().close() }
+        }
+
+        sent
     }
 
-    suspend fun pollCallSignals(receiverId: String, sinceMs: Long): List<SignalingEnvelope> = withContext(Dispatchers.IO) {
+    suspend fun pollCallSignals(receiverId: String, sinceMs: Long = 0L): List<SignalingEnvelope> = withContext(Dispatchers.IO) {
         val key = BackendConfig.activeSupabaseKey()
-        val cleanId = receiverId.trim()
+        val cleanId = receiverId.trim().removePrefix("@")
         if (key.isEmpty() || cleanId.isEmpty()) return@withContext emptyList()
 
         val encoded = Uri.encode(cleanId)
-        val url = "${BackendConfig.SUPABASE_REST_URL}call_signals?select=*&receiver_id=eq.$encoded&timestamp_ms=gte.$sinceMs&order=timestamp_ms.asc&limit=60"
-        val req = Request.Builder()
-            .url(url)
-            .withSupabaseHeaders(key)
-            .get()
-            .build()
+        val raw = executeGetWithFallback(
+            key,
+            "${BackendConfig.SUPABASE_REST_URL}call_signals?select=*&receiver_id=ilike.$encoded&order=timestamp_ms.desc&limit=60",
+            "${BackendConfig.SUPABASE_REST_URL}call_signals?select=*&receiver_id=ilike.$encoded&order=created_at.desc&limit=60",
+            "${BackendConfig.SUPABASE_REST_URL}call_signals?select=*&receiver_id=ilike.$encoded&limit=60"
+        ) ?: return@withContext emptyList()
 
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                BackendJsonParser.parseCallSignals(resp.body?.string().orEmpty())
-            }
-        }.getOrDefault(emptyList())
+        BackendJsonParser.parseCallSignals(raw).sortedBy { it.timestampMs }
     }
 
     companion object {
@@ -602,7 +702,7 @@ class SupabaseRestClient(
                 val out = mutableListOf<ChatUser>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val uid = obj.optString("user_id").ifBlank { obj.optString("id") }.trim()
+                    val uid = obj.optString("user_id").ifBlank { obj.optString("id") }.trim().removePrefix("@")
                     if (uid.isBlank()) continue
                     val name = obj.optString("name").ifBlank { obj.optString("username") }.ifBlank { uid }.trim()
                     val lastSeen = BackendJsonParser.parseAnyTimestamp(obj.opt("last_seen") ?: 0L)
@@ -637,7 +737,7 @@ class SupabaseRestClient(
                 val map = mutableMapOf<String, Pair<Int, Int>>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val uid = obj.optString("user_id").ifBlank { obj.optString("id") }.trim()
+                    val uid = obj.optString("user_id").ifBlank { obj.optString("id") }.trim().removePrefix("@")
                     if (uid.isBlank()) continue
                     val followers = obj.optInt("followers_count", 0).coerceAtLeast(0)
                     val following = obj.optInt("following_count", 0).coerceAtLeast(0)
@@ -654,8 +754,8 @@ class SupabaseRestClient(
                 val out = mutableListOf<SocialRelation>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val follower = obj.optString("follower_id", "").trim()
-                    val following = obj.optString("following_id", "").trim()
+                    val follower = obj.optString("follower_id", "").trim().removePrefix("@")
+                    val following = obj.optString("following_id", "").trim().removePrefix("@")
                     if (follower.isBlank() || following.isBlank() || follower.equals(following, true)) continue
                     val ts = BackendJsonParser.parseAnyTimestamp(obj.opt("timestamp_ms") ?: obj.opt("created_at") ?: 0L)
                         ?: System.currentTimeMillis()
@@ -673,7 +773,7 @@ class SupabaseRestClient(
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val postId = obj.optString("post_id", "").trim()
-                    val userId = obj.optString("user_id", "").trim()
+                    val userId = obj.optString("user_id", "").trim().removePrefix("@")
                     if (postId.isBlank() || userId.isBlank()) continue
                     val ts = BackendJsonParser.parseAnyTimestamp(obj.opt("created_at") ?: 0L)
                         ?: System.currentTimeMillis()
@@ -692,7 +792,7 @@ class SupabaseRestClient(
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("id", "").trim()
                     val postId = obj.optString("post_id", "").trim()
-                    val authorId = obj.optString("author_id", "").trim()
+                    val authorId = obj.optString("author_id", "").trim().removePrefix("@")
                     val authorName = obj.optString("author_name", authorId).trim().ifBlank { authorId }
                     val text = obj.optString("text", "").trim()
                     if (id.isBlank() || postId.isBlank() || authorId.isBlank() || text.isBlank()) continue
@@ -720,7 +820,7 @@ class SupabaseRestClient(
                 val out = mutableListOf<BlockedUser>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val uid = obj.optString("blocked_user_id", "").trim()
+                    val uid = obj.optString("blocked_user_id", "").trim().removePrefix("@")
                     if (uid.isBlank()) continue
                     val name = obj.optString("blocked_name", uid).trim().ifBlank { uid }
                     val ts = BackendJsonParser.parseAnyTimestamp(obj.opt("timestamp_ms") ?: obj.opt("created_at") ?: 0L)

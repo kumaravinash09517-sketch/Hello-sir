@@ -87,23 +87,37 @@ data class ChatUiState(
     fun isUserBlocked(userId: String): Boolean =
         userId.isNotBlank() && blockedUserIds.contains(userId.lowercase())
 
+    fun profileExtraFor(userId: String): UserProfileExtras? {
+        val clean = userId.trim().removePrefix("@")
+        if (clean.isEmpty()) return null
+        return profileExtras[clean] ?: profileExtras.entries.firstOrNull {
+            it.key.trim().removePrefix("@").equals(clean, ignoreCase = true)
+        }?.value
+    }
+
     fun followersOf(userId: String): List<ChatUser> {
+        val clean = userId.trim().removePrefix("@")
+        if (clean.isEmpty()) return emptyList()
         val followerIds = socialRelations
-            .filter { it.followingId.equals(userId, ignoreCase = true) }
-            .map { it.followerId }
+            .filter { it.followingId.trim().removePrefix("@").equals(clean, ignoreCase = true) }
+            .map { it.followerId.trim().removePrefix("@") }
+            .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
-        val userMap = users.associateBy { it.userId.lowercase() }
+        val userMap = users.associateBy { it.userId.trim().removePrefix("@").lowercase() }
         return followerIds.map { fid ->
             userMap[fid.lowercase()] ?: ChatUser(userId = fid, name = fid)
         }
     }
 
     fun followingOf(userId: String): List<ChatUser> {
+        val clean = userId.trim().removePrefix("@")
+        if (clean.isEmpty()) return emptyList()
         val followingIds = socialRelations
-            .filter { it.followerId.equals(userId, ignoreCase = true) }
-            .map { it.followingId }
+            .filter { it.followerId.trim().removePrefix("@").equals(clean, ignoreCase = true) }
+            .map { it.followingId.trim().removePrefix("@") }
+            .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
-        val userMap = users.associateBy { it.userId.lowercase() }
+        val userMap = users.associateBy { it.userId.trim().removePrefix("@").lowercase() }
         return followingIds.map { fid ->
             userMap[fid.lowercase()] ?: ChatUser(userId = fid, name = fid)
         }
@@ -354,6 +368,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 showProfileSettings = false,
                 viewedProfileUserId = if (tab == AppTab.PROFILE) it.viewedProfileUserId else null
             )
+        }
+        if (tab in setOf(AppTab.FEED, AppTab.REELS, AppTab.EXPLORE, AppTab.PROFILE)) {
+            refreshFeed()
         }
     }
 

@@ -77,6 +77,7 @@ import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class ChatRepository(
     context: Context,
@@ -103,6 +104,9 @@ class ChatRepository(
     private var activePeerTarget: String? = null
     private val seenMessageKeys = Collections.synchronizedSet(mutableSetOf<String>())
     private val processedSocialActionIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val pendingFollowMutations = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+
+    private fun normalizeId(raw: String): String = raw.trim().removePrefix("@")
 
     private val _session = MutableStateFlow<UserSession?>(null)
     val session: StateFlow<UserSession?> = _session.asStateFlow()
@@ -696,13 +700,22 @@ class ChatRepository(
 
     private suspend fun mergeAndUpsertRemotePosts(remotePosts: List<SocialPost>) {
         if (remotePosts.isEmpty()) return
-        for (remote in remotePosts) {
+        for (rawRemote in remotePosts) {
+            val remote = rawRemote.copy(authorId = normalizeId(rawRemote.authorId))
             val local = dao.getPostById(remote.id)?.toDomain()
             if (local == null) {
                 dao.upsertSocialPost(SocialPostEntity.fromDomain(remote))
             } else {
+                val lowerUrl = remote.mediaUri.lowercase(Locale.US).substringBefore('?')
+                val remoteLooksVideo = remote.mediaType == SocialMediaType.REEL ||
+                    lowerUrl.contains("/video/upload/") ||
+                    listOf(".mp4", ".mov", ".webm", ".mkv", ".m4v").any { lowerUrl.endsWith(it) }
+                val resolvedMediaType = if (remoteLooksVideo) SocialMediaType.REEL else local.mediaType
+
                 val merged = local.copy(
+                    authorId = normalizeId(local.authorId).ifBlank { remote.authorId },
                     authorName = remote.authorName.ifBlank { local.authorName },
+                    mediaType = resolvedMediaType,
                     mediaUri = remote.mediaUri.ifBlank { local.mediaUri },
                     inlineImageBase64 = if (remote.mediaUri.startsWith("http", true)) {
                         local.inlineImageBase64
@@ -710,6 +723,7 @@ class ChatRepository(
                         remote.inlineImageBase64.ifBlank { local.inlineImageBase64 }
                     },
                     caption = remote.caption.ifBlank { local.caption },
+                    timestampMs = if (local.timestampMs > 0L) local.timestampMs else remote.timestampMs,
                     likeCount = maxOf(local.likeCount, remote.likeCount),
                     commentCount = maxOf(local.commentCount, remote.commentCount),
                     shareCount = maxOf(local.shareCount, remote.shareCount),
@@ -728,25 +742,41 @@ class ChatRepository(
         remoteLikes: List<com.example.data.network.SupabasePostLike>,
         remoteComments: List<SocialComment>
     ) {
-        val blockedIds = dao.getBlockedUserIds().map { it.lowercase(Locale.US) }.toSet()
-        val userMap = users.associateBy { it.userId.lowercase(Locale.US) }
+        val blockedIds = dao.getBlockedUserIds().map { normalizeId(it).lowercase(Locale.US) }.toSet()
+        val userMap = users.associateBy { normalizeId(it.userId).lowercase(Locale.US) }
+
+        val nowMs = System.currentTimeMillis()
+        pendingFollowMutations.entries.removeIf { nowMs - it.value.second > 12_000L }
 
         // 1. Reconcile follows from public.follows
         if (remoteFollows != null) {
+            val normalizedRemote = remoteFollows.mapNotNull { rel ->
+                val f = normalizeId(rel.followerId)
+                val g = normalizeId(rel.followingId)
+                if (f.isBlank() || g.isBlank() || f.equals(g, ignoreCase = true)) null
+                else rel.copy(followerId = f, followingId = g)
+            }
             val localRelations = dao.getAllSocialRelations()
-            val remoteKeys = remoteFollows.map { "${it.followerId.lowercase(Locale.US)}|${it.followingId.lowercase(Locale.US)}" }.toSet()
+            val remoteKeys = normalizedRemote.map {
+                "${it.followerId.lowercase(Locale.US)}|${it.followingId.lowercase(Locale.US)}"
+            }.toSet()
             for (rel in localRelations) {
-                val key = "${rel.followerId.lowercase(Locale.US)}|${rel.followingId.lowercase(Locale.US)}"
-                if (!remoteKeys.contains(key)) {
+                val key = "${normalizeId(rel.followerId).lowercase(Locale.US)}|${normalizeId(rel.followingId).lowercase(Locale.US)}"
+                val pendingFollow = pendingFollowMutations[key]?.first
+                if (!remoteKeys.contains(key) && pendingFollow != true) {
                     dao.deleteSocialRelation(rel.followerId, rel.followingId)
                 }
             }
-            if (remoteFollows.isNotEmpty()) {
+            val relationsToUpsert = normalizedRemote.filter { rel ->
+                val key = "${rel.followerId.lowercase(Locale.US)}|${rel.followingId.lowercase(Locale.US)}"
+                pendingFollowMutations[key]?.first != false
+            }
+            if (relationsToUpsert.isNotEmpty()) {
                 dao.upsertSocialRelations(
-                    remoteFollows.map { SocialRelationEntity(it.followerId, it.followingId, it.timestampMs) }
+                    relationsToUpsert.map { SocialRelationEntity(it.followerId, it.followingId, it.timestampMs) }
                 )
             }
-            for (rel in remoteFollows) {
+            for (rel in relationsToUpsert) {
                 if (!rel.followerId.equals(currentUser.userId, true) &&
                     rel.followingId.equals(currentUser.userId, true) &&
                     !blockedIds.contains(rel.followerId.lowercase(Locale.US))
@@ -774,7 +804,8 @@ class ChatRepository(
 
         // Apply user follow counts + recalculate authoritative local relations
         for ((uid, counts) in followCounts) {
-            val existing = dao.getProfileExtra(uid)?.toDomain() ?: UserProfileExtras(userId = uid)
+            val cleanUid = normalizeId(uid)
+            val existing = dao.getProfileExtra(cleanUid)?.toDomain() ?: UserProfileExtras(userId = cleanUid)
             dao.upsertProfileExtra(
                 ProfileExtraEntity.fromDomain(
                     existing.copy(
@@ -784,7 +815,7 @@ class ChatRepository(
                 )
             )
         }
-        recalculateFollowExtras(currentUser.userId)
+        recalculateFollowExtras(currentUser.userId, allowDecrease = remoteFollows != null)
 
         // 2. Reconcile likes from public.post_likes
         if (remoteLikes.isNotEmpty()) {
@@ -870,35 +901,54 @@ class ChatRepository(
         }
     }
 
-    private suspend fun recalculateFollowExtras(currentUserId: String?) {
+    private suspend fun recalculateFollowExtras(currentUserId: String?, allowDecrease: Boolean = true) {
         val allRelations = dao.getAllSocialRelations()
-        val followersMap = allRelations.groupBy { it.followingId }
-        val followingMap = allRelations.groupBy { it.followerId }
-        val myFollowedSet = if (!currentUserId.isNullOrBlank()) {
+        val followersMap = allRelations.groupBy { normalizeId(it.followingId).lowercase(Locale.US) }
+        val followingMap = allRelations.groupBy { normalizeId(it.followerId).lowercase(Locale.US) }
+        val cleanMe = currentUserId?.let { normalizeId(it) }
+        val myFollowedSet = if (!cleanMe.isNullOrBlank()) {
             allRelations
-                .filter { it.followerId.equals(currentUserId, ignoreCase = true) }
-                .map { it.followingId.lowercase(Locale.US) }
+                .filter { normalizeId(it.followerId).equals(cleanMe, ignoreCase = true) }
+                .map { normalizeId(it.followingId).lowercase(Locale.US) }
                 .toSet()
         } else {
             emptySet()
         }
 
-        val knownIds = (followersMap.keys + followingMap.keys + dao.getAllUsers().map { it.userId }).distinct()
-        for (uid in knownIds) {
-            val fCount = followersMap.entries
-                .filter { it.key.equals(uid, ignoreCase = true) }
-                .sumOf { it.value.size }
-            val ingCount = followingMap.entries
-                .filter { it.key.equals(uid, ignoreCase = true) }
-                .sumOf { it.value.size }
-            val existing = dao.getProfileExtra(uid)?.toDomain() ?: UserProfileExtras(userId = uid)
-            val followedByMe = myFollowedSet.contains(uid.lowercase(Locale.US))
-            if (existing.followersCount != fCount || existing.followingCount != ingCount || existing.isFollowedByMe != followedByMe) {
+        val canonicalByLower = linkedMapOf<String, String>()
+        for (u in dao.getAllUsers()) {
+            val clean = normalizeId(u.userId)
+            if (clean.isNotBlank()) canonicalByLower.putIfAbsent(clean.lowercase(Locale.US), clean)
+        }
+        for (rel in allRelations) {
+            val f = normalizeId(rel.followerId)
+            val g = normalizeId(rel.followingId)
+            if (f.isNotBlank()) canonicalByLower.putIfAbsent(f.lowercase(Locale.US), f)
+            if (g.isNotBlank()) canonicalByLower.putIfAbsent(g.lowercase(Locale.US), g)
+        }
+
+        for ((lowerKey, canonicalUid) in canonicalByLower) {
+            val fCount = followersMap[lowerKey].orEmpty()
+                .distinctBy { normalizeId(it.followerId).lowercase(Locale.US) }
+                .size
+            val ingCount = followingMap[lowerKey].orEmpty()
+                .distinctBy { normalizeId(it.followingId).lowercase(Locale.US) }
+                .size
+            val existing = dao.getProfileExtra(canonicalUid)?.toDomain()
+                ?: UserProfileExtras(userId = canonicalUid)
+            val followedByMe = myFollowedSet.contains(lowerKey)
+            val nextFollowersCount = if (allowDecrease) fCount else maxOf(existing.followersCount, fCount)
+            val nextFollowingCount = if (allowDecrease) ingCount else maxOf(existing.followingCount, ingCount)
+
+            if (existing.followersCount != nextFollowersCount ||
+                existing.followingCount != nextFollowingCount ||
+                existing.isFollowedByMe != followedByMe
+            ) {
                 dao.upsertProfileExtra(
                     ProfileExtraEntity.fromDomain(
                         existing.copy(
-                            followersCount = fCount,
-                            followingCount = ingCount,
+                            followersCount = nextFollowersCount,
+                            followingCount = nextFollowingCount,
                             isFollowedByMe = followedByMe
                         )
                     )
@@ -1368,6 +1418,7 @@ class ChatRepository(
             _uploadProgress.value = UploadProgressState("Done", 100)
             val anySucceeded = sendResult is NetworkResult.Success || syncedToPostsApi || syncedToSupabase
             notificationHelper.completeUploadNotification(uploadId, uploadLabel, success = anySucceeded)
+            scope.launch { refreshFeed() }
 
             return when {
                 sendResult is NetworkResult.Blocked -> sendResult
@@ -1539,27 +1590,34 @@ class ChatRepository(
 
     suspend fun toggleFollowUser(targetUserId: String) {
         val me = _session.value ?: return
-        if (targetUserId.equals(me.userId, ignoreCase = true)) return
+        val cleanMeId = normalizeId(me.userId)
+        val cleanTargetInput = normalizeId(targetUserId)
+        if (cleanTargetInput.isBlank() || cleanTargetInput.equals(cleanMeId, ignoreCase = true)) return
 
-        val targetExtra = dao.getProfileExtra(targetUserId)?.toDomain()
-            ?: UserProfileExtras(userId = targetUserId)
-        val myExtra = dao.getProfileExtra(me.userId)?.toDomain()
-            ?: UserProfileExtras(userId = me.userId)
+        val canonicalTargetId = dao.getUserById(cleanTargetInput)?.userId?.let { normalizeId(it) }
+            ?.takeIf { it.isNotBlank() } ?: cleanTargetInput
+        val targetExtra = dao.getProfileExtra(canonicalTargetId)?.toDomain()
+            ?: UserProfileExtras(userId = canonicalTargetId)
+        val myExtra = dao.getProfileExtra(cleanMeId)?.toDomain()
+            ?: UserProfileExtras(userId = cleanMeId)
 
         val nowFollowing = !targetExtra.isFollowedByMe
         val delta = if (nowFollowing) 1 else -1
 
         val nowMs = System.currentTimeMillis()
+        val mutationKey = "${cleanMeId.lowercase(Locale.US)}|${canonicalTargetId.lowercase(Locale.US)}"
+        pendingFollowMutations[mutationKey] = nowFollowing to nowMs
+
         if (nowFollowing) {
             dao.upsertSocialRelation(
                 SocialRelationEntity(
-                    followerId = me.userId,
-                    followingId = targetUserId,
+                    followerId = cleanMeId,
+                    followingId = canonicalTargetId,
                     timestampMs = nowMs
                 )
             )
         } else {
-            dao.deleteSocialRelation(followerId = me.userId, followingId = targetUserId)
+            dao.deleteSocialRelation(followerId = cleanMeId, followingId = canonicalTargetId)
         }
 
         val updatedTargetExtra = targetExtra.copy(
@@ -1571,80 +1629,88 @@ class ChatRepository(
         )
         dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedTargetExtra))
         dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedMyExtra))
-        recalculateFollowExtras(me.userId)
+        recalculateFollowExtras(cleanMeId, allowDecrease = true)
 
         val action = SocialActionEnvelope(
             actionId = "act_${UUID.randomUUID()}",
             actionType = if (nowFollowing) "follow" else "unfollow",
-            actorId = me.userId,
+            actorId = cleanMeId,
             actorName = me.name,
-            targetUserId = targetUserId
+            targetUserId = canonicalTargetId
         )
         recordActionId(action.actionId)
         scope.launch {
             runCatching {
                 val json = JSONObject().apply {
-                    put("follower_id", me.userId)
-                    put("following_id", targetUserId)
+                    put("follower_id", cleanMeId)
+                    put("following_id", canonicalTargetId)
                     put("action", if (nowFollowing) "follow" else "unfollow")
                 }.toString()
                 api.followAction(json.toRequestBody(jsonMediaType))
             }
             if (supabaseClient.isConfigured()) {
                 if (nowFollowing) {
-                    supabaseClient.upsertFollow(me.userId, targetUserId, nowMs)
+                    supabaseClient.upsertFollow(cleanMeId, canonicalTargetId, nowMs)
                 } else {
-                    supabaseClient.deleteFollow(me.userId, targetUserId)
+                    supabaseClient.deleteFollow(cleanMeId, canonicalTargetId)
                 }
-                val refreshedTarget = dao.getProfileExtra(targetUserId)?.toDomain() ?: updatedTargetExtra
-                val refreshedMe = dao.getProfileExtra(me.userId)?.toDomain() ?: updatedMyExtra
+                val refreshedTarget = dao.getProfileExtra(canonicalTargetId)?.toDomain() ?: updatedTargetExtra
+                val refreshedMe = dao.getProfileExtra(cleanMeId)?.toDomain() ?: updatedMyExtra
                 supabaseClient.updateUserFollowCounts(
-                    targetUserId,
+                    canonicalTargetId,
                     refreshedTarget.followersCount,
                     refreshedTarget.followingCount
                 )
                 supabaseClient.updateUserFollowCounts(
-                    me.userId,
+                    cleanMeId,
                     refreshedMe.followersCount,
                     refreshedMe.followingCount
                 )
             }
         }
-        sendSocialWireEnvelope(me.userId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
+        sendSocialWireEnvelope(cleanMeId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
     }
 
     suspend fun removeFollower(followerUserId: String) {
         val me = _session.value ?: return
-        if (followerUserId.equals(me.userId, ignoreCase = true)) return
+        val cleanMeId = normalizeId(me.userId)
+        val cleanFollowerInput = normalizeId(followerUserId)
+        if (cleanFollowerInput.isBlank() || cleanFollowerInput.equals(cleanMeId, ignoreCase = true)) return
 
-        dao.deleteSocialRelation(followerId = followerUserId, followingId = me.userId)
-        val myExtra = dao.getProfileExtra(me.userId)?.toDomain() ?: UserProfileExtras(userId = me.userId)
+        val canonicalFollowerId = dao.getUserById(cleanFollowerInput)?.userId?.let { normalizeId(it) }
+            ?.takeIf { it.isNotBlank() } ?: cleanFollowerInput
+        val mutationKey = "${canonicalFollowerId.lowercase(Locale.US)}|${cleanMeId.lowercase(Locale.US)}"
+        pendingFollowMutations[mutationKey] = false to System.currentTimeMillis()
+
+        dao.deleteSocialRelation(followerId = canonicalFollowerId, followingId = cleanMeId)
+        val myExtra = dao.getProfileExtra(cleanMeId)?.toDomain() ?: UserProfileExtras(userId = cleanMeId)
         val updatedMyExtra = myExtra.copy(followersCount = (myExtra.followersCount - 1).coerceAtLeast(0))
         dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedMyExtra))
 
-        val followerExtra = dao.getProfileExtra(followerUserId)?.toDomain() ?: UserProfileExtras(userId = followerUserId)
+        val followerExtra = dao.getProfileExtra(canonicalFollowerId)?.toDomain()
+            ?: UserProfileExtras(userId = canonicalFollowerId)
         val updatedFollowerExtra = followerExtra.copy(followingCount = (followerExtra.followingCount - 1).coerceAtLeast(0))
         dao.upsertProfileExtra(ProfileExtraEntity.fromDomain(updatedFollowerExtra))
-        recalculateFollowExtras(me.userId)
+        recalculateFollowExtras(cleanMeId, allowDecrease = true)
 
         val action = SocialActionEnvelope(
             actionId = "rmf_${UUID.randomUUID()}",
             actionType = "remove_follower",
-            actorId = me.userId,
+            actorId = cleanMeId,
             actorName = me.name,
-            targetUserId = followerUserId
+            targetUserId = canonicalFollowerId
         )
         recordActionId(action.actionId)
         scope.launch {
             if (supabaseClient.isConfigured()) {
-                supabaseClient.deleteFollow(followerId = followerUserId, followingId = me.userId)
-                val refreshedMe = dao.getProfileExtra(me.userId)?.toDomain() ?: updatedMyExtra
-                val refreshedFollower = dao.getProfileExtra(followerUserId)?.toDomain() ?: updatedFollowerExtra
-                supabaseClient.updateUserFollowCounts(me.userId, refreshedMe.followersCount, refreshedMe.followingCount)
-                supabaseClient.updateUserFollowCounts(followerUserId, refreshedFollower.followersCount, refreshedFollower.followingCount)
+                supabaseClient.deleteFollow(followerId = canonicalFollowerId, followingId = cleanMeId)
+                val refreshedMe = dao.getProfileExtra(cleanMeId)?.toDomain() ?: updatedMyExtra
+                val refreshedFollower = dao.getProfileExtra(canonicalFollowerId)?.toDomain() ?: updatedFollowerExtra
+                supabaseClient.updateUserFollowCounts(cleanMeId, refreshedMe.followersCount, refreshedMe.followingCount)
+                supabaseClient.updateUserFollowCounts(canonicalFollowerId, refreshedFollower.followersCount, refreshedFollower.followingCount)
             }
         }
-        sendSocialWireEnvelope(me.userId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
+        sendSocialWireEnvelope(cleanMeId, BROADCAST_TARGET_ID, BackendJsonParser.encodeSocialAction(action))
     }
 
     suspend fun blockUser(targetUserId: String, targetName: String) {

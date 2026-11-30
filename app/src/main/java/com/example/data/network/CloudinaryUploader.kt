@@ -119,6 +119,48 @@ class MediaUploadService(
         val apiSecret = BackendConfig.cloudinaryApiSecret
         if (apiKey.isEmpty() || apiSecret.isEmpty()) return null
 
+        val normalizedName = ensureFileExtension(fileName, mimeType)
+        val isVideo = mimeType.startsWith("video/", ignoreCase = true) ||
+            normalizedName.endsWith(".mp4", ignoreCase = true) ||
+            normalizedName.endsWith(".mov", ignoreCase = true) ||
+            normalizedName.endsWith(".webm", ignoreCase = true) ||
+            normalizedName.endsWith(".mkv", ignoreCase = true)
+
+        val autoUrl = executeCloudinaryUpload(
+            uploadUrl = BackendConfig.CLOUDINARY_UPLOAD_URL,
+            bytes = bytes,
+            fileName = normalizedName,
+            mimeType = mimeType,
+            apiKey = apiKey,
+            apiSecret = apiSecret,
+            onProgress = onProgress
+        )
+        if (!autoUrl.isNullOrBlank()) return autoUrl
+
+        if (isVideo) {
+            val videoEndpoint = "https://api.cloudinary.com/v1_1/${BackendConfig.CLOUDINARY_CLOUD_NAME}/video/upload"
+            return executeCloudinaryUpload(
+                uploadUrl = videoEndpoint,
+                bytes = bytes,
+                fileName = normalizedName,
+                mimeType = mimeType.ifBlank { "video/mp4" },
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                onProgress = onProgress
+            )
+        }
+        return null
+    }
+
+    private fun executeCloudinaryUpload(
+        uploadUrl: String,
+        bytes: ByteArray,
+        fileName: String,
+        mimeType: String,
+        apiKey: String,
+        apiSecret: String,
+        onProgress: (Int) -> Unit
+    ): String? {
         val timestampSec = (System.currentTimeMillis() / 1000L).toString()
         val folder = "hello_sir"
         val signature = computeCloudinarySignature(
@@ -134,7 +176,7 @@ class MediaUploadService(
 
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addFormDataPart("file", fileName.ifBlank { "upload.bin" }, fileBody)
+            .addFormDataPart("file", fileName, fileBody)
             .addFormDataPart("api_key", apiKey)
             .addFormDataPart("timestamp", timestampSec)
             .addFormDataPart("folder", folder)
@@ -142,7 +184,7 @@ class MediaUploadService(
             .build()
 
         val request = Request.Builder()
-            .url(BackendConfig.CLOUDINARY_UPLOAD_URL)
+            .url(uploadUrl)
             .post(requestBody)
             .build()
 
@@ -166,7 +208,10 @@ class MediaUploadService(
         mediaTypeTag: String,
         onProgress: (Int) -> Unit
     ): String? {
-        val safeName = fileName.ifBlank { "file_${System.currentTimeMillis()}" }
+        val safeName = ensureFileExtension(
+            fileName = fileName.ifBlank { "file_${System.currentTimeMillis()}" },
+            mimeType = mimeType
+        )
         val fileBody = ProgressBytesRequestBody(
             bytes = bytes,
             mediaType = mimeType.ifBlank { "application/octet-stream" }.toMediaTypeOrNull(),
@@ -182,6 +227,30 @@ class MediaUploadService(
             val raw = response.body()?.string().orEmpty()
             parseRenderUploadResponse(raw)
         }.getOrNull()
+    }
+
+    private fun ensureFileExtension(fileName: String, mimeType: String): String {
+        val base = fileName.trim().ifBlank { "upload_${System.currentTimeMillis()}" }
+        val lowerName = base.lowercase(Locale.US)
+        val hasKnownExt = listOf(
+            ".jpg", ".jpeg", ".png", ".webp", ".gif",
+            ".mp4", ".mov", ".webm", ".mkv", ".m4v",
+            ".mp3", ".m4a", ".wav", ".ogg", ".pdf"
+        ).any { lowerName.endsWith(it) }
+        if (hasKnownExt) return base
+
+        val lowerMime = mimeType.trim().lowercase(Locale.US)
+        val ext = when {
+            lowerMime.contains("mp4") || lowerMime.startsWith("video/") -> ".mp4"
+            lowerMime.contains("png") -> ".png"
+            lowerMime.contains("webp") -> ".webp"
+            lowerMime.contains("gif") -> ".gif"
+            lowerMime.startsWith("image/") -> ".jpg"
+            lowerMime.startsWith("audio/") -> ".m4a"
+            lowerMime.contains("pdf") -> ".pdf"
+            else -> ".bin"
+        }
+        return "$base$ext"
     }
 
     companion object {

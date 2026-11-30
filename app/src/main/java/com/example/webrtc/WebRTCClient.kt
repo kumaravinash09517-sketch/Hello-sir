@@ -129,14 +129,19 @@ class WebRTCClient(
     }
 
     private val remoteFrameNotifierSink = VideoSink { _: VideoFrame ->
-        if (!_callState.value.hasRemoteVideoFrame) {
+        if (!_callState.value.hasRemoteVideoFrame || _callState.value.status == CallStatus.CONNECTING) {
             scope.launch {
                 _callState.update { it.copy(hasRemoteVideoFrame = true) }
+                if (_callState.value.status == CallStatus.CONNECTING) {
+                    markCallConnected()
+                }
             }
         }
     }
 
     private val pendingIceCandidates = mutableListOf<IceCandidate>()
+    private var pendingAnswerSdp: String? = null
+    private var offerRetryJob: Job? = null
     private var audioFocusRequest: AudioFocusRequest? = null
 
     private val _callState = MutableStateFlow(CallUiState())
@@ -222,6 +227,7 @@ class WebRTCClient(
         configureCallAudio(enableSpeaker = isVideo)
         isFrontCameraActive = true
         switchedToRelayFallback = false
+        pendingAnswerSdp = null
         synchronized(pendingIceCandidates) { pendingIceCandidates.clear() }
         signalingClient.setActiveCallMode(true)
 
@@ -233,7 +239,7 @@ class WebRTCClient(
             isCameraEnabled = isVideo,
             isSpeakerOn = isVideo,
             isFrontCamera = true,
-            iceStatusLabel = "Calling via Global STUN/TURN…"
+            iceStatusLabel = "Ringing • Global STUN/TURN…"
         )
         ActiveCallService.syncService(appContext, isActive = true)
 
@@ -252,33 +258,60 @@ class WebRTCClient(
                     val sdp = desc ?: return
                     pc.setLocalDescription(object : SimpleSdpObserver() {
                         override fun onSetSuccess() {
+                            val offerEnv = SignalingEnvelope(
+                                signalId = "offer_${UUID.randomUUID()}",
+                                type = "offer",
+                                sender = currentUserId,
+                                senderName = currentUserName,
+                                receiver = targetUserId,
+                                sdp = sdp.description,
+                                isVideo = isVideo
+                            )
                             scope.launch(Dispatchers.IO) {
-                                signalingClient.sendSignal(
-                                    SignalingEnvelope(
-                                        signalId = "offer_${UUID.randomUUID()}",
-                                        type = "offer",
-                                        sender = currentUserId,
-                                        senderName = currentUserName,
-                                        receiver = targetUserId,
-                                        sdp = sdp.description,
-                                        isVideo = isVideo
-                                    )
-                                )
+                                signalingClient.sendSignal(offerEnv)
+                            }
+                            offerRetryJob?.cancel()
+                            offerRetryJob = scope.launch {
+                                delay(4_000L)
+                                if (isActive && _callState.value.status == CallStatus.OUTGOING_RINGING) {
+                                    launch(Dispatchers.IO) {
+                                        signalingClient.sendSignal(
+                                            offerEnv.copy(timestampMs = System.currentTimeMillis())
+                                        )
+                                    }
+                                }
+                            }
+                            val bufferedAnswer = pendingAnswerSdp
+                            if (bufferedAnswer != null) {
+                                pendingAnswerSdp = null
+                                applyRemoteAnswer(pc, bufferedAnswer)
                             }
                         }
 
                         override fun onSetFailure(error: String?) {
                             scope.launch {
-                                _callState.update { it.copy(iceStatusLabel = "SDP setup failed • Retrying") }
+                                _callState.update { it.copy(iceStatusLabel = "Offer SDP failed • Retrying") }
                             }
                         }
                     }, sdp)
+                }
+
+                override fun onCreateFailure(error: String?) {
+                    scope.launch {
+                        _callState.update { it.copy(iceStatusLabel = "Call setup failed (${error ?: "SDP"})") }
+                    }
                 }
             }, constraints)
         }
     }
 
     fun onIncomingSignal(envelope: SignalingEnvelope) {
+        scope.launch {
+            handleSignalOnMain(envelope)
+        }
+    }
+
+    private fun handleSignalOnMain(envelope: SignalingEnvelope) {
         when (envelope.type) {
             "offer" -> {
                 val activeRemote = _callState.value.remoteUserId
@@ -286,6 +319,9 @@ class WebRTCClient(
                     activeRemote.equals(envelope.sender, ignoreCase = true)
 
                 if (isSamePeerRenegotiation && envelope.sdp != null) {
+                    if (envelope.sdp == _callState.value.pendingOfferSdp) {
+                        return
+                    }
                     val pc = peerConnection
                     val signalingState = pc?.signalingState()
                     if (signalingState == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
@@ -340,29 +376,55 @@ class WebRTCClient(
                 ActiveCallService.syncService(appContext, isActive = true)
             }
 
-            "answer" -> {
-                val sdpDesc = envelope.sdp ?: return
-                val pc = peerConnection ?: return
-                val answerSdp = SessionDescription(SessionDescription.Type.ANSWER, sdpDesc)
-                pc.setRemoteDescription(object : SimpleSdpObserver() {
-                    override fun onSetSuccess() {
-                        flushPendingIce()
-                        scope.launch {
-                            if (_callState.value.status != CallStatus.CONNECTED) {
-                                _callState.update {
-                                    it.copy(
-                                        status = CallStatus.CONNECTING,
-                                        iceStatusLabel = "Peer negotiated • Establishing ICE…"
-                                    )
-                                }
-                                startConnectionWatchdog()
-                            }
-                        }
+            "call_accepted", "accepted", "answered" -> {
+                if (!_callState.value.isActive ||
+                    !_callState.value.remoteUserId.equals(envelope.sender, ignoreCase = true)
+                ) {
+                    return
+                }
+                offerRetryJob?.cancel()
+                if (_callState.value.status == CallStatus.OUTGOING_RINGING) {
+                    _callState.update {
+                        it.copy(
+                            status = CallStatus.CONNECTING,
+                            iceStatusLabel = "Call answered • Connecting media…"
+                        )
                     }
-                }, answerSdp)
+                    startConnectionWatchdog()
+                }
+            }
+
+            "answer" -> {
+                if (!_callState.value.isActive ||
+                    !_callState.value.remoteUserId.equals(envelope.sender, ignoreCase = true)
+                ) {
+                    return
+                }
+                offerRetryJob?.cancel()
+                val sdpDesc = envelope.sdp ?: return
+                val pc = peerConnection
+                if (pc == null || pc.localDescription == null) {
+                    pendingAnswerSdp = sdpDesc
+                    if (_callState.value.status == CallStatus.OUTGOING_RINGING) {
+                        _callState.update {
+                            it.copy(
+                                status = CallStatus.CONNECTING,
+                                iceStatusLabel = "Answered • Preparing connection…"
+                            )
+                        }
+                        startConnectionWatchdog()
+                    }
+                    return
+                }
+                applyRemoteAnswer(pc, sdpDesc)
             }
 
             "ice" -> {
+                if (!_callState.value.isActive ||
+                    !_callState.value.remoteUserId.equals(envelope.sender, ignoreCase = true)
+                ) {
+                    return
+                }
                 val candStr = envelope.candidate ?: return
                 val mid = envelope.sdpMid ?: "0"
                 val ice = IceCandidate(mid, envelope.sdpMLineIndex, candStr)
@@ -382,6 +444,39 @@ class WebRTCClient(
                 }
             }
         }
+    }
+
+    private fun applyRemoteAnswer(pc: PeerConnection, sdpDesc: String) {
+        val answerSdp = SessionDescription(SessionDescription.Type.ANSWER, sdpDesc)
+        pc.setRemoteDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+                flushPendingIce()
+                scope.launch {
+                    if (_callState.value.isActive && _callState.value.status != CallStatus.CONNECTED) {
+                        _callState.update {
+                            it.copy(
+                                status = CallStatus.CONNECTING,
+                                iceStatusLabel = "Peer negotiated • Establishing ICE…"
+                            )
+                        }
+                        startConnectionWatchdog()
+                    }
+                }
+            }
+
+            override fun onSetFailure(error: String?) {
+                scope.launch {
+                    if (_callState.value.isActive && _callState.value.status != CallStatus.CONNECTED) {
+                        _callState.update {
+                            it.copy(
+                                status = CallStatus.CONNECTING,
+                                iceStatusLabel = "Negotiating ICE route…"
+                            )
+                        }
+                    }
+                }
+            }
+        }, answerSdp)
     }
 
     private fun handleIceRestartOffer(offerSdp: String, remoteUserId: String) {
@@ -438,10 +533,24 @@ class WebRTCClient(
                 isCameraEnabled = withVideo,
                 isSpeakerOn = withVideo,
                 isFrontCamera = true,
-                iceStatusLabel = "Connecting P2P…"
+                iceStatusLabel = "Accepted • Connecting media…"
             )
         }
         ActiveCallService.syncService(appContext, isActive = true)
+
+        // Immediately notify caller that receiver accepted so caller exits "Ringing..." right away
+        scope.launch(Dispatchers.IO) {
+            signalingClient.sendSignal(
+                SignalingEnvelope(
+                    signalId = "acc_${UUID.randomUUID()}",
+                    type = "call_accepted",
+                    sender = currentUserId,
+                    senderName = currentUserName,
+                    receiver = state.remoteUserId,
+                    isVideo = withVideo
+                )
+            )
+        }
 
         scope.launch {
             activeIceServers = signalingClient.fetchIceServers(defaultIceServers)
@@ -477,9 +586,27 @@ class WebRTCClient(
                                         )
                                     }
                                 }
+
+                                override fun onSetFailure(error: String?) {
+                                    scope.launch {
+                                        _callState.update { it.copy(iceStatusLabel = "Answer setup failed • Retrying") }
+                                    }
+                                }
                             }, answer)
                         }
+
+                        override fun onCreateFailure(error: String?) {
+                            scope.launch {
+                                _callState.update { it.copy(iceStatusLabel = "Create answer failed") }
+                            }
+                        }
                     }, constraints)
+                }
+
+                override fun onSetFailure(error: String?) {
+                    scope.launch {
+                        _callState.update { it.copy(iceStatusLabel = "Offer apply failed • Retrying") }
+                    }
                 }
             }, remoteOffer)
         }
@@ -698,12 +825,15 @@ class WebRTCClient(
     }
 
     private fun markCallConnected() {
+        if (!_callState.value.isActive) return
+        offerRetryJob?.cancel()
+        offerRetryJob = null
         connectionWatchdogJob?.cancel()
         connectionWatchdogJob = null
         val label = if (switchedToRelayFallback) {
-            "Connected • Global TURN Relay"
+            "Connected • TURN / STUN"
         } else {
-            "Connected • Direct P2P Media"
+            "Connected"
         }
         _callState.update {
             it.copy(
@@ -717,14 +847,14 @@ class WebRTCClient(
     private fun startConnectionWatchdog() {
         connectionWatchdogJob?.cancel()
         connectionWatchdogJob = scope.launch {
-            delay(9_000L)
-            if (isActive && _callState.value.status == CallStatus.CONNECTING) {
-                _callState.update { it.copy(iceStatusLabel = "Optimizing P2P route…") }
-                triggerIceRestart("Connecting timeout 9s")
-            }
             delay(8_000L)
             if (isActive && _callState.value.status == CallStatus.CONNECTING) {
-                _callState.update { it.copy(iceStatusLabel = "Switching to TURN Relay…") }
+                _callState.update { it.copy(iceStatusLabel = "Optimizing P2P route…") }
+                triggerIceRestart("Connecting timeout 8s")
+            }
+            delay(9_000L)
+            if (isActive && _callState.value.status == CallStatus.CONNECTING) {
+                _callState.update { it.copy(iceStatusLabel = "Retrying STUN/TURN ICE…") }
                 switchToRelayAndRestartIce()
             }
         }
@@ -732,20 +862,18 @@ class WebRTCClient(
 
     private fun switchToRelayAndRestartIce() {
         val pc = peerConnection ?: return
-        if (!switchedToRelayFallback) {
-            switchedToRelayFallback = true
-            val relayConfig = PeerConnection.RTCConfiguration(activeIceServers).apply {
-                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-                iceTransportsType = PeerConnection.IceTransportsType.RELAY
-                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-                audioJitterBufferMaxPackets = 120
-                audioJitterBufferFastAccelerate = true
-            }
-            runCatching { pc.setConfiguration(relayConfig) }
+        switchedToRelayFallback = true
+        val refreshedConfig = PeerConnection.RTCConfiguration(activeIceServers).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            iceTransportsType = PeerConnection.IceTransportsType.ALL
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            audioJitterBufferMaxPackets = 120
+            audioJitterBufferFastAccelerate = true
         }
-        triggerIceRestart("TURN relay fallback")
+        runCatching { pc.setConfiguration(refreshedConfig) }
+        triggerIceRestart("ICE fallback restart")
     }
 
     private fun tuneAudioSenderPriority() {
@@ -971,6 +1099,9 @@ class WebRTCClient(
 
     fun cleanupCallResources() {
         signalingClient.setActiveCallMode(false)
+        offerRetryJob?.cancel()
+        offerRetryJob = null
+        pendingAnswerSdp = null
         callTimerJob?.cancel()
         callTimerJob = null
         cameraWatchdogJob?.cancel()

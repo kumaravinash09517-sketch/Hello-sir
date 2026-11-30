@@ -66,9 +66,6 @@ class SignalingClient(
     @Volatile
     private var highFrequencyCallMode: Boolean = false
 
-    @Volatile
-    private var lastSupabaseSignalSinceMs: Long = 0L
-
     private val _transportState = MutableStateFlow(SignalingTransportState.DISCONNECTED)
     val transportState: StateFlow<SignalingTransportState> = _transportState.asStateFlow()
 
@@ -87,14 +84,14 @@ class SignalingClient(
     }
 
     fun connect(userId: String) {
-        if (currentUserId == userId && !isStopped && pollJob?.isActive == true) return
-        currentUserId = userId
+        if (currentUserId.equals(userId, ignoreCase = true) && !isStopped && pollJob?.isActive == true) return
+        currentUserId = userId.trim().removePrefix("@")
         isStopped = false
-        lastSupabaseSignalSinceMs = System.currentTimeMillis() - 60_000L
-        openWebSocket(userId)
-        startCallPolling(userId)
+        val cleanId = currentUserId!!
+        openWebSocket(cleanId)
+        startCallPolling(cleanId)
         scope.launch {
-            fetchActiveCalls(userId)
+            fetchActiveCalls(cleanId)
             refreshIceServers()
         }
     }
@@ -179,15 +176,8 @@ class SignalingClient(
                     val supaJob = async {
                         if (supabaseClient.isConfigured()) {
                             runCatching {
-                                val supaSignals = supabaseClient.pollCallSignals(
-                                    receiverId = userId,
-                                    sinceMs = lastSupabaseSignalSinceMs
-                                )
+                                val supaSignals = supabaseClient.pollCallSignals(receiverId = userId)
                                 if (supaSignals.isNotEmpty()) {
-                                    val maxTs = supaSignals.maxOf { it.timestampMs }
-                                    if (maxTs > lastSupabaseSignalSinceMs) {
-                                        lastSupabaseSignalSinceMs = (maxTs - 8_000L).coerceAtLeast(lastSupabaseSignalSinceMs)
-                                    }
                                     if (_transportState.value == SignalingTransportState.CONNECTING) {
                                         _transportState.value = SignalingTransportState.REST_BRIDGE_ACTIVE
                                     }
@@ -206,7 +196,7 @@ class SignalingClient(
                     fetchActiveCalls(userId)
                 }
                 tick++
-                delay(if (highFrequencyCallMode) 600L else 1_500L)
+                delay(if (highFrequencyCallMode) 450L else 1_400L)
             }
         }
     }
@@ -267,10 +257,23 @@ class SignalingClient(
 
     fun onRestSignalsReceived(signals: List<SignalingEnvelope>) {
         val me = currentUserId ?: return
+        val endedBySender = mutableMapOf<String, Long>()
         for (env in signals) {
+            if (env.type == "call_end" || env.type == "call_reject") {
+                val key = env.sender.lowercase()
+                val prev = endedBySender[key] ?: 0L
+                if (env.timestampMs > prev) endedBySender[key] = env.timestampMs
+            }
+        }
+        for (env in signals.sortedBy { it.timestampMs }) {
             val isForMe = env.receiver.isBlank() || env.receiver.equals(me, ignoreCase = true)
             val isNotMine = !env.sender.equals(me, ignoreCase = true)
             if (isForMe && isNotMine) {
+                val endTs = endedBySender[env.sender.lowercase()]
+                if (env.type == "offer" && endTs != null && endTs >= env.timestampMs) {
+                    processedSignalIds.add(env.signalId)
+                    continue
+                }
                 dispatchIfNew(env)
             }
         }
@@ -282,7 +285,9 @@ class SignalingClient(
         } else {
             0L
         }
-        if ((envelope.type == "offer" || envelope.type == "call_end" || envelope.type == "call_reject") && ageMs > 90_000L) {
+        if ((envelope.type == "offer" || envelope.type == "call_end" || envelope.type == "call_reject") &&
+            ageMs > 300_000L
+        ) {
             processedSignalIds.add(envelope.signalId)
             return
         }
@@ -294,6 +299,12 @@ class SignalingClient(
     suspend fun sendSignal(envelope: SignalingEnvelope) {
         val encoded = BackendJsonParser.encodeSignal(envelope)
         val rawJsonPayload = encoded.removePrefix(BackendJsonParser.PREFIX_SIGNAL)
+        val signalStatus = when (envelope.type.lowercase()) {
+            "offer" -> "ringing"
+            "call_accepted", "accepted", "answered", "answer" -> "accepted"
+            "call_end", "call_reject" -> "ended"
+            else -> "active"
+        }
 
         // 1. Push via open WebSocket when available
         webSocket?.send(rawJsonPayload)
@@ -302,6 +313,7 @@ class SignalingClient(
         val signalBody = JSONObject().apply {
             put("signal_id", envelope.signalId)
             put("type", envelope.type)
+            put("status", signalStatus)
             put("sender", envelope.sender)
             put("sender_id", envelope.sender)
             envelope.senderName?.let { put("sender_name", it) }

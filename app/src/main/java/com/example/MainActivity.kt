@@ -435,7 +435,8 @@ class MainActivity : ComponentActivity() {
                                                         post.mediaUri,
                                                         post.caption.ifBlank { "Reel_${post.authorId}" }
                                                     )
-                                                }
+                                                },
+                                                onRefresh = viewModel::refreshFeed
                                             )
                                         }
 

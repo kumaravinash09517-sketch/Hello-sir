@@ -451,7 +451,7 @@ fun FeedScreen(
                             items = uiState.socialPosts,
                             key = { _, post -> "post_${post.id}" }
                         ) { _, post ->
-                            val isFollowed = uiState.profileExtras[post.authorId]?.isFollowedByMe == true
+                            val isFollowed = uiState.profileExtraFor(post.authorId)?.isFollowedByMe == true
                             val authorAvatar = userMap[post.authorId.lowercase()]?.avatarUrl
                             SocialPostCard(
                                 post = post,

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
@@ -75,6 +76,7 @@ fun ReelsScreen(
     onShareToChat: (SocialPost, String) -> Unit,
     onPublishReel: (Uri?, String) -> Unit,
     onDownloadVideo: (SocialPost) -> Unit = {},
+    onRefresh: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentUserId = uiState.session?.userId.orEmpty()
@@ -172,7 +174,7 @@ fun ReelsScreen(
                     .testTag("reels_pager")
             ) { page ->
                 val reel = reels[page]
-                val isFollowed = uiState.profileExtras[reel.authorId]?.isFollowedByMe == true
+                val isFollowed = uiState.profileExtraFor(reel.authorId)?.isFollowedByMe == true
                 val authorAvatar = userMap[reel.authorId.lowercase()]?.avatarUrl
 
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -349,18 +351,42 @@ fun ReelsScreen(
                     color = Color.White,
                     fontWeight = FontWeight.Bold
                 )
-                TextButton(
-                    onClick = { showCreateReelSheet = true },
-                    modifier = Modifier.testTag("create_reel_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AddCircleOutline,
-                        contentDescription = null,
-                        tint = Color.White
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("New Reel", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("refresh_reels_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh Reels",
+                            tint = Color.White
+                        )
+                    }
+                    TextButton(
+                        onClick = { showCreateReelSheet = true },
+                        modifier = Modifier.testTag("create_reel_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddCircleOutline,
+                            contentDescription = null,
+                            tint = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("New Reel", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
                 }
+            }
+            if (uiState.isRefreshing && uiState.uploadProgress == null) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                )
             }
             uiState.uploadProgress?.let { progress ->
                 Surface(

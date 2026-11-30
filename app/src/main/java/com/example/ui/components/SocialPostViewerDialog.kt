@@ -131,8 +131,11 @@ fun SocialPostViewerDialog(
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val post = posts[page]
-                val authorUser = userMap[post.authorId.lowercase()]
-                val isFollowed = profileExtras[post.authorId]?.isFollowedByMe == true
+                val cleanAuthor = post.authorId.trim().removePrefix("@")
+                val authorUser = userMap[cleanAuthor.lowercase()]
+                val isFollowed = (profileExtras[cleanAuthor] ?: profileExtras.entries.firstOrNull {
+                    it.key.trim().removePrefix("@").equals(cleanAuthor, ignoreCase = true)
+                }?.value)?.isFollowedByMe == true
                 var showDoubleTapHeart by remember(post.id) { mutableStateOf(false) }
 
                 LaunchedEffect(showDoubleTapHeart) {

@@ -362,7 +362,7 @@ interface ChatDao {
     @Query("SELECT * FROM users")
     suspend fun getAllUsers(): List<UserEntity>
 
-    @Query("SELECT * FROM users WHERE userId = :userId LIMIT 1")
+    @Query("SELECT * FROM users WHERE userId = :userId COLLATE NOCASE LIMIT 1")
     suspend fun getUserById(userId: String): UserEntity?
 
     @Query("SELECT * FROM messages ORDER BY timestampMs ASC")
@@ -420,7 +420,7 @@ interface ChatDao {
     @Query("SELECT * FROM profile_extras")
     fun observeProfileExtras(): Flow<List<ProfileExtraEntity>>
 
-    @Query("SELECT * FROM profile_extras WHERE userId = :userId LIMIT 1")
+    @Query("SELECT * FROM profile_extras WHERE userId = :userId COLLATE NOCASE LIMIT 1")
     suspend fun getProfileExtra(userId: String): ProfileExtraEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -477,13 +477,13 @@ interface ChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSocialRelations(relations: List<SocialRelationEntity>)
 
-    @Query("DELETE FROM social_relations WHERE followerId = :followerId AND followingId = :followingId")
+    @Query("DELETE FROM social_relations WHERE followerId = :followerId COLLATE NOCASE AND followingId = :followingId COLLATE NOCASE")
     suspend fun deleteSocialRelation(followerId: String, followingId: String)
 
-    @Query("SELECT * FROM social_relations WHERE followingId = :userId")
+    @Query("SELECT * FROM social_relations WHERE followingId = :userId COLLATE NOCASE")
     suspend fun getFollowersOf(userId: String): List<SocialRelationEntity>
 
-    @Query("SELECT * FROM social_relations WHERE followerId = :userId")
+    @Query("SELECT * FROM social_relations WHERE followerId = :userId COLLATE NOCASE")
     suspend fun getFollowingOf(userId: String): List<SocialRelationEntity>
 
     @Query("DELETE FROM social_relations")
@@ -498,10 +498,10 @@ interface ChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBlockedUser(entity: BlockedUserEntity)
 
-    @Query("DELETE FROM blocked_users WHERE blockedUserId = :userId")
+    @Query("DELETE FROM blocked_users WHERE blockedUserId = :userId COLLATE NOCASE")
     suspend fun deleteBlockedUser(userId: String)
 
-    @Query("SELECT EXISTS(SELECT 1 FROM blocked_users WHERE blockedUserId = :userId)")
+    @Query("SELECT EXISTS(SELECT 1 FROM blocked_users WHERE blockedUserId = :userId COLLATE NOCASE)")
     suspend fun isUserBlocked(userId: String): Boolean
 
     @Query("DELETE FROM blocked_users")

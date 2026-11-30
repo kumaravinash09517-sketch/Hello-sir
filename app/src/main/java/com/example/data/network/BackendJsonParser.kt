@@ -115,10 +115,25 @@ object BackendJsonParser {
 
     private fun parseSignalObject(obj: JSONObject): SignalingEnvelope? {
         val rawType = optStringFirst(obj, "type", "signal_type", "event") ?: return null
-        val normalizedType = rawType.lowercase(Locale.US)
+        val normalizedRawType = rawType.lowercase(Locale.US)
+        val statusField = optStringFirst(obj, "status")?.lowercase(Locale.US)
+        val embeddedAnswer = optStringFirst(obj, "answer")
+        if (normalizedRawType == "offer" && embeddedAnswer == null &&
+            statusField in setOf("ended", "rejected", "cancelled", "canceled", "accepted", "answered")
+        ) {
+            return null
+        }
+        val normalizedType = when {
+            normalizedRawType in setOf("accepted", "answered", "call_accepted", "call_answered") -> "call_accepted"
+            normalizedRawType == "offer" && statusField in setOf("accepted", "answered") &&
+                embeddedAnswer != null -> "answer"
+            else -> normalizedRawType
+        }
         val sender = optStringFirst(obj, "sender", "sender_id", "senderId", "caller_id", "from")
+            ?.trim()?.removePrefix("@")
             ?: return null
         val receiver = optStringFirst(obj, "receiver", "receiver_id", "receiverId", "callee_id", "to")
+            ?.trim()?.removePrefix("@")
             ?: return null
         val timestampMs = parseTimestampFirst(
             obj,
@@ -480,23 +495,40 @@ object BackendJsonParser {
 
     private fun parseSocialPostObject(obj: JSONObject): SocialPost? {
         val id = optStringFirst(obj, "id", "post_id") ?: return null
-        val authorId = optStringFirst(obj, "author_id", "user_id", "sender_id", "sender") ?: return null
-        val authorName = optStringFirst(obj, "author_name", "name") ?: authorId
-        val mediaType = runCatching {
-            SocialMediaType.valueOf(obj.optString("media_type", "PHOTO").uppercase(Locale.US))
-        }.getOrDefault(SocialMediaType.PHOTO)
-        val resolvedMediaUri = optStringFirst(obj, "media_uri", "media_url", "mediaUrl")
+        val authorId = optStringFirst(obj, "author_id", "authorId", "user_id", "userId", "sender_id", "sender")
+            ?.trim()?.removePrefix("@")
+            ?: return null
+        val authorName = optStringFirst(obj, "author_name", "authorName", "name") ?: authorId
+        val resolvedMediaUri = optStringFirst(obj, "media_uri", "media_url", "mediaUrl", "video_url", "url")
             ?.let { BackendConfig.resolveUploadUrl(it) }
             .orEmpty()
+        val inlineB64 = optStringFirst(obj, "b64", "inline_image_base64").orEmpty()
+        val rawMediaType = optStringFirst(obj, "media_type", "mediaType", "type", "post_type")
+            ?.trim()?.lowercase(Locale.US).orEmpty()
+        val mediaLower = resolvedMediaUri.lowercase(Locale.US)
+        val isVideoUrl = mediaLower.contains("/video/upload/") ||
+            mediaLower.substringBefore('?').let { clean ->
+                clean.endsWith(".mp4") || clean.endsWith(".mov") ||
+                    clean.endsWith(".webm") || clean.endsWith(".mkv") || clean.endsWith(".m4v")
+            }
+
+        val mediaType = when {
+            rawMediaType in setOf("reel", "reels", "video", "reel_video", "short", "mp4") -> SocialMediaType.REEL
+            rawMediaType in setOf("quote", "shayari", "text") -> SocialMediaType.QUOTE
+            rawMediaType in setOf("photo", "image", "img", "pic") && !isVideoUrl -> SocialMediaType.PHOTO
+            isVideoUrl -> SocialMediaType.REEL
+            resolvedMediaUri.isBlank() && inlineB64.isBlank() -> SocialMediaType.QUOTE
+            else -> SocialMediaType.PHOTO
+        }
         return SocialPost(
             id = id,
             authorId = authorId,
             authorName = authorName,
             mediaType = mediaType,
             mediaUri = resolvedMediaUri,
-            inlineImageBase64 = obj.optString("b64", ""),
-            caption = obj.optString("caption", ""),
-            shayariTag = obj.optString("shayari_tag", ""),
+            inlineImageBase64 = inlineB64,
+            caption = optStringFirst(obj, "caption", "text", "description").orEmpty(),
+            shayariTag = optStringFirst(obj, "shayari_tag", "shayariTag").orEmpty(),
             timestampMs = parseTimestampFirst(obj, "timestamp_ms", "timestampMs", "timestamp", "created_at")
                 ?: System.currentTimeMillis(),
             likeCount = obj.optInt("likes", 0),
@@ -504,7 +536,7 @@ object BackendJsonParser {
             shareCount = obj.optInt("shares", 0),
             reachCount = obj.optInt("reach", 1),
             isRepost = obj.optBoolean("is_repost", false),
-            repostedFromName = optStringFirst(obj, "repost_from")
+            repostedFromName = optStringFirst(obj, "repost_from", "repostFrom")
         )
     }
 

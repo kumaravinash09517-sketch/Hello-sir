@@ -73,7 +73,7 @@ fun ActivityScreen(
     val totalLikes = remember(myPosts) { myPosts.sumOf { it.likeCount } }
     val totalComments = remember(myPosts) { myPosts.sumOf { it.commentCount } }
     val followerCount = maxOf(
-        uiState.profileExtras[myUserId]?.followersCount ?: 0,
+        uiState.profileExtraFor(myUserId)?.followersCount ?: 0,
         uiState.followersOf(myUserId).size
     )
 

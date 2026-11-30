@@ -209,7 +209,7 @@ fun ExploreScreen(
                 } else {
                     items(uiState.exploredUsers, key = { "exp_${it.userId}" }) { user ->
                         val isMe = user.userId.equals(currentUserId, ignoreCase = true)
-                        val isFollowed = uiState.profileExtras[user.userId]?.isFollowedByMe == true
+                        val isFollowed = uiState.profileExtraFor(user.userId)?.isFollowedByMe == true
                         Card(
                             onClick = { onOpenUserProfile(user.userId) },
                             shape = RoundedCornerShape(16.dp),

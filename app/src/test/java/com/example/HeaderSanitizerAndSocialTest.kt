@@ -542,4 +542,78 @@ class HeaderSanitizerAndSocialTest {
         assertFalse(s0.hindiText.isBlank())
         assertFalse(s1.hindiText.isBlank())
     }
+
+    @Test
+    fun backendJsonParser_normalizesReelMediaTypesAndCallAcceptedSignals() {
+        val postsJson = """
+            [
+              {
+                "id": "p_vid",
+                "author_id": "@Avinash",
+                "author_name": "Avinash",
+                "media_type": "video",
+                "media_uri": "https://res.cloudinary.com/dvjhguyzo/video/upload/v1/hello_sir/clip.mp4",
+                "caption": "Video reel"
+              },
+              {
+                "id": "p_camel",
+                "authorId": "@rohit",
+                "mediaType": "reel",
+                "mediaUrl": "https://rendar2-o9gq.onrender.com/uploads/clip2.mov",
+                "caption": "CamelCase reel"
+              }
+            ]
+        """.trimIndent()
+        val parsedPosts = BackendJsonParser.parseSocialPosts(postsJson)
+        assertEquals(2, parsedPosts.size)
+        assertEquals("Avinash", parsedPosts[0].authorId)
+        assertEquals(SocialMediaType.REEL, parsedPosts[0].mediaType)
+        assertEquals("rohit", parsedPosts[1].authorId)
+        assertEquals(SocialMediaType.REEL, parsedPosts[1].mediaType)
+
+        val signalsJson = """
+            [
+              {"signal_id": "s1", "type": "accepted", "sender_id": "@priya", "receiver_id": "rohit", "timestamp_ms": 1700000001000},
+              {"signal_id": "s2", "type": "answered", "sender_id": "priya", "receiver_id": "@rohit", "timestamp_ms": 1700000002000},
+              {"signal_id": "s3", "type": "offer", "status": "ended", "sender_id": "rohit", "receiver_id": "priya", "sdp": "v=0", "timestamp_ms": 1700000003000},
+              {"signal_id": "s4", "type": "offer", "status": "accepted", "answer": "v=0ans", "sender_id": "priya", "receiver_id": "rohit", "timestamp_ms": 1700000004000}
+            ]
+        """.trimIndent()
+        val parsedSignals = BackendJsonParser.parseCallSignals(signalsJson)
+        assertEquals(3, parsedSignals.size)
+        assertEquals("call_accepted", parsedSignals[0].type)
+        assertEquals("priya", parsedSignals[0].sender)
+        assertEquals("call_accepted", parsedSignals[1].type)
+        assertEquals("rohit", parsedSignals[1].receiver)
+        assertEquals("answer", parsedSignals[2].type)
+        assertEquals("v=0ans", parsedSignals[2].sdp)
+    }
+
+    @Test
+    fun chatUiState_resolvesProfileExtraAndRelationsCaseInsensitivelyWithAtPrefix() {
+        val me = UserSession(userId = "Me", name = "Me", deviceLockId = "DEV-1", lockedAtMs = 1L)
+        val u1 = ChatUser(userId = "Avinash", name = "Avinash", explicitOnline = true)
+        val state = ChatUiState(
+            session = me,
+            users = listOf(u1),
+            profileExtras = mapOf(
+                "Avinash" to com.example.data.model.UserProfileExtras(
+                    userId = "Avinash",
+                    bio = "Creator",
+                    followersCount = 3,
+                    followingCount = 1,
+                    isFollowedByMe = true
+                )
+            ),
+            socialRelations = listOf(
+                SocialRelation(followerId = "@me", followingId = "@avinash", timestampMs = 100L),
+                SocialRelation(followerId = "AVINASH", followingId = "Me", timestampMs = 200L)
+            )
+        )
+
+        assertTrue(state.profileExtraFor("avinash")?.isFollowedByMe == true)
+        assertTrue(state.profileExtraFor("@AVINASH")?.isFollowedByMe == true)
+        assertEquals(listOf("Avinash"), state.followingOf("ME").map { it.userId })
+        assertEquals(listOf("Avinash"), state.followersOf("@me").map { it.userId })
+    }
 }
